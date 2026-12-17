@@ -122,7 +122,6 @@ router.post(
         imageUrl,
       } = req.body;
 
-      // Required Field Validation
       if (
         typeof name !== "string" ||
         !name.trim() ||
@@ -142,7 +141,6 @@ router.post(
         });
       }
 
-      // Image URL Validation
       if (typeof imageUrl !== "string" || !imageUrl.trim()) {
         return res.status(400).json({
           success: false,
@@ -168,7 +166,6 @@ router.post(
         });
       }
 
-      // Validate Category ID
       if (!ObjectId.isValid(categoryId)) {
         return res.status(400).json({
           success: false,
@@ -208,7 +205,6 @@ router.post(
         });
       }
 
-      // Verify Category
       const category = await db.collection("categories").findOne({
         _id: new ObjectId(categoryId),
       });
@@ -220,7 +216,6 @@ router.post(
         });
       }
 
-      // Create Product
       const product = {
         name: name.trim(),
         description: description.trim(),
@@ -264,6 +259,192 @@ router.post(
       res.status(500).json({
         success: false,
         message: "Failed to add product",
+      });
+    }
+  }
+);
+
+// ==========================================
+// PUT /api/manager/products/:id
+// Update Existing Product
+// ==========================================
+
+router.put(
+  "/products/:id",
+  requireAuth,
+  requireManager,
+  requireStoreOwnership,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID",
+        });
+      }
+
+      const {
+        name,
+        description,
+        categoryId,
+        price,
+        discountPrice,
+        unit,
+        stock,
+        imageUrl,
+      } = req.body;
+
+      if (
+        typeof name !== "string" ||
+        !name.trim() ||
+        typeof description !== "string" ||
+        !description.trim() ||
+        !categoryId ||
+        price === undefined ||
+        price === "" ||
+        typeof unit !== "string" ||
+        !unit.trim() ||
+        stock === undefined ||
+        stock === ""
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide all required product information",
+        });
+      }
+
+      if (typeof imageUrl !== "string" || !imageUrl.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Product image URL is required",
+        });
+      }
+
+      let parsedImageUrl;
+
+      try {
+        parsedImageUrl = new URL(imageUrl.trim());
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid image URL",
+        });
+      }
+
+      if (!["http:", "https:"].includes(parsedImageUrl.protocol)) {
+        return res.status(400).json({
+          success: false,
+          message: "Image URL must use HTTP or HTTPS",
+        });
+      }
+
+      if (!ObjectId.isValid(categoryId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid category ID",
+        });
+      }
+
+      const productPrice = Number(price);
+      const productStock = Number(stock);
+
+      const productDiscount =
+        discountPrice === undefined || discountPrice === ""
+          ? null
+          : Number(discountPrice);
+
+      if (
+        !Number.isFinite(productPrice) ||
+        productPrice <= 0 ||
+        !Number.isInteger(productStock) ||
+        productStock < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid price or stock quantity",
+        });
+      }
+
+      if (
+        productDiscount !== null &&
+        (!Number.isFinite(productDiscount) ||
+          productDiscount < 0 ||
+          productDiscount >= productPrice)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Discounted price must be less than regular price",
+        });
+      }
+
+      const category = await db.collection("categories").findOne({
+        _id: new ObjectId(categoryId),
+      });
+
+      if (!category) {
+        return res.status(404).json({
+          success: false,
+          message: "Selected category not found",
+        });
+      }
+
+      const productFilter = {
+        _id: new ObjectId(id),
+        storeId: req.store.id,
+        managerId: req.user.id,
+      };
+
+      const existingProduct = await db
+        .collection("products")
+        .findOne(productFilter);
+
+      if (!existingProduct) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found in your store",
+        });
+      }
+
+      const updatedProduct = {
+        name: name.trim(),
+        description: description.trim(),
+
+        categoryId: category._id,
+        categoryName: category.name,
+
+        image: imageUrl.trim(),
+        images: [imageUrl.trim()],
+
+        price: productPrice,
+        discountPrice: productDiscount,
+        unit: unit.trim(),
+
+        stock: productStock,
+        status: productStock > 0 ? "available" : "out_of_stock",
+
+        updatedAt: new Date(),
+      };
+
+      await db.collection("products").updateOne(productFilter, {
+        $set: updatedProduct,
+      });
+
+      const product = await db.collection("products").findOne(productFilter);
+
+      res.status(200).json({
+        success: true,
+        message: "Product updated successfully",
+        data: product,
+      });
+    } catch (error) {
+      console.error("Update Product Error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to update product",
       });
     }
   }
