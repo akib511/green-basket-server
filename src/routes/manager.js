@@ -450,4 +450,58 @@ router.put(
   }
 );
 
+// ==========================================
+// DELETE /api/manager/products/:id
+// Delete Product from Assigned Store
+// ==========================================
+
+router.delete(
+  "/products/:id",
+  requireAuth,
+  requireManager,
+  requireStoreOwnership,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const { id } = req.params;
+
+      // Validate Product ID
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID",
+        });
+      }
+
+      // Only delete products belonging to this manager's store
+      const productFilter = {
+        _id: new ObjectId(id),
+        storeId: req.store.id,
+        managerId: req.user.id,
+      };
+
+      const result = await db.collection("products").deleteOne(productFilter);
+
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found in your store",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Product deleted successfully",
+      });
+    } catch (error) {
+      console.error("Delete Product Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to delete product",
+      });
+    }
+  }
+);
+
 export { router as managerRouter };
