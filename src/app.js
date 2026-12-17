@@ -4,6 +4,7 @@ import cookieParser from "cookie-parser";
 
 import { managerRouter } from "./routes/manager.js";
 import { categoryRouter } from "./routes/category.js";
+import { managerDashboardRouter } from "./routes/manager-dashboard.js";
 
 const app = express();
 
@@ -18,10 +19,10 @@ const allowedOrigins = [
 app.use(
   cors({
     origin(origin, callback) {
-      // Allow non-browser requests (no Origin header) and allowed local origins.
       if (!origin || allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
+
       return callback(new Error(`CORS blocked for origin: ${origin}`));
     },
     credentials: true,
@@ -33,6 +34,7 @@ app.use(cookieParser());
 
 // Routes
 app.use("/api/manager", managerRouter);
+app.use("/api/manager/dashboard", managerDashboardRouter);
 app.use("/api/categories", categoryRouter);
 
 app.get("/", (req, res) => {
@@ -42,14 +44,13 @@ app.get("/", (req, res) => {
   });
 });
 
-// Basic error handler (including multer/CORS errors)
+// Error Handler
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
 
   const message = err?.message || "Internal server error";
   const status = message.startsWith("CORS blocked") ? 403 : 400;
 
-  // Multer/file and validation-like errors get 400; fallback to 500 when unknown.
   const isKnownClientError =
     status === 403 ||
     message.includes("Only image files are allowed") ||
