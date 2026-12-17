@@ -9,6 +9,7 @@ import { categoryRouter } from "./routes/category.js";
 import { shopRouter } from "./routes/shop.js";
 import { cartRouter } from "./routes/cart.js";
 import { ordersRouter } from "./routes/orders.js";
+import reviewsRouter from "./routes/reviews.js";
 
 const app = express();
 
@@ -44,6 +45,7 @@ app.use("/api/shop", shopRouter);
 app.use("/api/cart", cartRouter);
 app.use("/api/orders", ordersRouter);
 app.use("/api/wishlist", wishlistRouter);
+app.use("/api/reviews", reviewsRouter);
 
 app.get("/", (req, res) => {
   res.status(200).json({
