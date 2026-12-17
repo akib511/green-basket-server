@@ -1,21 +1,16 @@
 ﻿import express from "express";
 import { ObjectId } from "mongodb";
-
+import { getDB } from "../config/database.js";
 import {
   requireAuth,
   requireManager,
   requireStoreOwnership,
 } from "../middleware/auth.js";
 
-import { getDB } from "../config/database.js";
-
 const router = express.Router();
 
-// ==========================================
 // GET /api/manager/me
-// Get Manager Information and Assigned Store
-// ==========================================
-
+// Get manager and store information
 router.get(
   "/me",
   requireAuth,
@@ -23,29 +18,16 @@ router.get(
   requireStoreOwnership,
   async (req, res) => {
     try {
-      const manager = req.user;
-      const store = req.store;
-
       res.status(200).json({
         success: true,
         message: "Manager information retrieved successfully",
         data: {
-          manager: {
-            id: manager.id,
-            name: manager.name,
-            email: manager.email,
-            role: manager.role,
-            photoURL: manager.photoURL,
-          },
-          store: {
-            id: store.id,
-            name: store.name,
-            status: store.status,
-          },
+          manager: req.manager,
+          store: req.store,
         },
       });
     } catch (error) {
-      console.error("GET Manager Error:", error);
+      console.error("GET Manager Context Error:", error.message);
 
       res.status(500).json({
         success: false,
@@ -55,11 +37,8 @@ router.get(
   }
 );
 
-// ==========================================
 // GET /api/manager/products
-// Get All Products of Assigned Store
-// ==========================================
-
+// Get all products of logged-in manager
 router.get(
   "/products",
   requireAuth,
@@ -80,28 +59,25 @@ router.get(
 
       res.status(200).json({
         success: true,
-        message: "Store products retrieved successfully",
+        message: "Products retrieved successfully",
         data: {
           products,
           totalProducts: products.length,
         },
       });
     } catch (error) {
-      console.error("Get Manager Products Error:", error);
+      console.error("GET Manager Products Error:", error.message);
 
       res.status(500).json({
         success: false,
-        message: "Failed to retrieve store products",
+        message: "Failed to retrieve products",
       });
     }
   }
 );
 
-// ==========================================
 // POST /api/manager/products
-// Add New Product
-// ==========================================
-
+// Add a new product
 router.post(
   "/products",
   requireAuth,
@@ -109,60 +85,29 @@ router.post(
   requireStoreOwnership,
   async (req, res) => {
     try {
-      const db = getDB();
-
       const {
         name,
         description,
         categoryId,
         price,
-        unit,
         discountPrice,
+        unit,
         stock,
         imageUrl,
       } = req.body;
 
       if (
-        typeof name !== "string" ||
-        !name.trim() ||
-        typeof description !== "string" ||
-        !description.trim() ||
+        !name?.trim() ||
+        !description?.trim() ||
         !categoryId ||
+        !unit?.trim() ||
+        !imageUrl?.trim() ||
         price === undefined ||
-        price === "" ||
-        typeof unit !== "string" ||
-        !unit.trim() ||
-        stock === undefined ||
-        stock === ""
+        stock === undefined
       ) {
         return res.status(400).json({
           success: false,
           message: "Please provide all required product information",
-        });
-      }
-
-      if (typeof imageUrl !== "string" || !imageUrl.trim()) {
-        return res.status(400).json({
-          success: false,
-          message: "Product image URL is required",
-        });
-      }
-
-      let parsedImageUrl;
-
-      try {
-        parsedImageUrl = new URL(imageUrl.trim());
-      } catch {
-        return res.status(400).json({
-          success: false,
-          message: "Please provide a valid image URL",
-        });
-      }
-
-      if (!["http:", "https:"].includes(parsedImageUrl.protocol)) {
-        return res.status(400).json({
-          success: false,
-          message: "Image URL must use HTTP or HTTPS",
         });
       }
 
@@ -173,37 +118,56 @@ router.post(
         });
       }
 
-      const productPrice = Number(price);
-      const productStock = Number(stock);
+      try {
+        const imageURLObject = new URL(imageUrl);
 
-      const productDiscount =
+        if (!["http:", "https:"].includes(imageURLObject.protocol)) {
+          throw new Error("Invalid image URL");
+        }
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid HTTP or HTTPS image URL",
+        });
+      }
+
+      const numericPrice = Number(price);
+      const numericStock = Number(stock);
+      const numericDiscountPrice =
         discountPrice === undefined || discountPrice === ""
           ? null
           : Number(discountPrice);
 
-      if (
-        !Number.isFinite(productPrice) ||
-        productPrice <= 0 ||
-        !Number.isInteger(productStock) ||
-        productStock < 0
-      ) {
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
         return res.status(400).json({
           success: false,
-          message: "Invalid price or stock quantity",
+          message: "Price must be greater than zero",
         });
       }
 
       if (
-        productDiscount !== null &&
-        (!Number.isFinite(productDiscount) ||
-          productDiscount < 0 ||
-          productDiscount >= productPrice)
+        !Number.isInteger(numericStock) ||
+        numericStock < 0
       ) {
         return res.status(400).json({
           success: false,
-          message: "Discounted price must be less than regular price",
+          message: "Stock must be a non-negative integer",
         });
       }
+
+      if (
+        numericDiscountPrice !== null &&
+        (!Number.isFinite(numericDiscountPrice) ||
+          numericDiscountPrice <= 0 ||
+          numericDiscountPrice >= numericPrice)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Discount price must be less than regular price",
+        });
+      }
+
+      const db = getDB();
 
       const category = await db.collection("categories").findOne({
         _id: new ObjectId(categoryId),
@@ -216,45 +180,42 @@ router.post(
         });
       }
 
-      const product = {
+      const now = new Date();
+
+      const newProduct = {
         name: name.trim(),
         description: description.trim(),
-
-        categoryId: category._id,
+        categoryId: new ObjectId(categoryId),
         categoryName: category.name,
-
+        price: numericPrice,
+        discountPrice: numericDiscountPrice,
+        unit: unit.trim(),
+        stock: numericStock,
+        imageUrl: imageUrl.trim(),
         image: imageUrl.trim(),
         images: [imageUrl.trim()],
-
-        price: productPrice,
-        discountPrice: productDiscount,
-        unit: unit.trim(),
-
-        stock: productStock,
-
-        status: productStock > 0 ? "available" : "out_of_stock",
-
+        status: numericStock > 0 ? "available" : "out_of_stock",
         storeId: req.store.id,
         storeName: req.store.name,
-
         managerId: req.user.id,
-
-        createdAt: new Date(),
-        updatedAt: new Date(),
+        createdAt: now,
+        updatedAt: now,
       };
 
-      const result = await db.collection("products").insertOne(product);
+      const result = await db
+        .collection("products")
+        .insertOne(newProduct);
 
       res.status(201).json({
         success: true,
         message: "Product added successfully",
         data: {
+          ...newProduct,
           _id: result.insertedId,
-          ...product,
         },
       });
     } catch (error) {
-      console.error("Add Product Error:", error);
+      console.error("Add Product Error:", error.message);
 
       res.status(500).json({
         success: false,
@@ -264,11 +225,8 @@ router.post(
   }
 );
 
-// ==========================================
 // PUT /api/manager/products/:id
-// Update Existing Product
-// ==========================================
-
+// Update manager's own product
 router.put(
   "/products/:id",
   requireAuth,
@@ -276,7 +234,6 @@ router.put(
   requireStoreOwnership,
   async (req, res) => {
     try {
-      const db = getDB();
       const { id } = req.params;
 
       if (!ObjectId.isValid(id)) {
@@ -298,46 +255,17 @@ router.put(
       } = req.body;
 
       if (
-        typeof name !== "string" ||
-        !name.trim() ||
-        typeof description !== "string" ||
-        !description.trim() ||
+        !name?.trim() ||
+        !description?.trim() ||
         !categoryId ||
+        !unit?.trim() ||
+        !imageUrl?.trim() ||
         price === undefined ||
-        price === "" ||
-        typeof unit !== "string" ||
-        !unit.trim() ||
-        stock === undefined ||
-        stock === ""
+        stock === undefined
       ) {
         return res.status(400).json({
           success: false,
           message: "Please provide all required product information",
-        });
-      }
-
-      if (typeof imageUrl !== "string" || !imageUrl.trim()) {
-        return res.status(400).json({
-          success: false,
-          message: "Product image URL is required",
-        });
-      }
-
-      let parsedImageUrl;
-
-      try {
-        parsedImageUrl = new URL(imageUrl.trim());
-      } catch {
-        return res.status(400).json({
-          success: false,
-          message: "Please provide a valid image URL",
-        });
-      }
-
-      if (!["http:", "https:"].includes(parsedImageUrl.protocol)) {
-        return res.status(400).json({
-          success: false,
-          message: "Image URL must use HTTP or HTTPS",
         });
       }
 
@@ -348,37 +276,56 @@ router.put(
         });
       }
 
-      const productPrice = Number(price);
-      const productStock = Number(stock);
+      try {
+        const imageURLObject = new URL(imageUrl);
 
-      const productDiscount =
+        if (!["http:", "https:"].includes(imageURLObject.protocol)) {
+          throw new Error("Invalid image URL");
+        }
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid HTTP or HTTPS image URL",
+        });
+      }
+
+      const numericPrice = Number(price);
+      const numericStock = Number(stock);
+      const numericDiscountPrice =
         discountPrice === undefined || discountPrice === ""
           ? null
           : Number(discountPrice);
 
-      if (
-        !Number.isFinite(productPrice) ||
-        productPrice <= 0 ||
-        !Number.isInteger(productStock) ||
-        productStock < 0
-      ) {
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
         return res.status(400).json({
           success: false,
-          message: "Invalid price or stock quantity",
+          message: "Price must be greater than zero",
         });
       }
 
       if (
-        productDiscount !== null &&
-        (!Number.isFinite(productDiscount) ||
-          productDiscount < 0 ||
-          productDiscount >= productPrice)
+        !Number.isInteger(numericStock) ||
+        numericStock < 0
       ) {
         return res.status(400).json({
           success: false,
-          message: "Discounted price must be less than regular price",
+          message: "Stock must be a non-negative integer",
         });
       }
+
+      if (
+        numericDiscountPrice !== null &&
+        (!Number.isFinite(numericDiscountPrice) ||
+          numericDiscountPrice <= 0 ||
+          numericDiscountPrice >= numericPrice)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Discount price must be less than regular price",
+        });
+      }
+
+      const db = getDB();
 
       const category = await db.collection("categories").findOne({
         _id: new ObjectId(categoryId),
@@ -404,43 +351,44 @@ router.put(
       if (!existingProduct) {
         return res.status(404).json({
           success: false,
-          message: "Product not found in your store",
+          message: "Product not found or you do not own this product",
         });
       }
 
       const updatedProduct = {
         name: name.trim(),
         description: description.trim(),
-
-        categoryId: category._id,
+        categoryId: new ObjectId(categoryId),
         categoryName: category.name,
-
+        price: numericPrice,
+        discountPrice: numericDiscountPrice,
+        unit: unit.trim(),
+        stock: numericStock,
+        imageUrl: imageUrl.trim(),
         image: imageUrl.trim(),
         images: [imageUrl.trim()],
-
-        price: productPrice,
-        discountPrice: productDiscount,
-        unit: unit.trim(),
-
-        stock: productStock,
-        status: productStock > 0 ? "available" : "out_of_stock",
-
+        status: numericStock > 0 ? "available" : "out_of_stock",
         updatedAt: new Date(),
       };
 
-      await db.collection("products").updateOne(productFilter, {
-        $set: updatedProduct,
-      });
-
-      const product = await db.collection("products").findOne(productFilter);
+      await db.collection("products").updateOne(
+        productFilter,
+        {
+          $set: updatedProduct,
+        }
+      );
 
       res.status(200).json({
         success: true,
         message: "Product updated successfully",
-        data: product,
+        data: {
+          ...existingProduct,
+          ...updatedProduct,
+          _id: existingProduct._id,
+        },
       });
     } catch (error) {
-      console.error("Update Product Error:", error);
+      console.error("Update Product Error:", error.message);
 
       res.status(500).json({
         success: false,
@@ -450,11 +398,8 @@ router.put(
   }
 );
 
-// ==========================================
 // DELETE /api/manager/products/:id
-// Delete Product from Assigned Store
-// ==========================================
-
+// Delete manager's own product
 router.delete(
   "/products/:id",
   requireAuth,
@@ -462,10 +407,8 @@ router.delete(
   requireStoreOwnership,
   async (req, res) => {
     try {
-      const db = getDB();
       const { id } = req.params;
 
-      // Validate Product ID
       if (!ObjectId.isValid(id)) {
         return res.status(400).json({
           success: false,
@@ -473,30 +416,29 @@ router.delete(
         });
       }
 
-      // Only delete products belonging to this manager's store
-      const productFilter = {
+      const db = getDB();
+
+      const result = await db.collection("products").deleteOne({
         _id: new ObjectId(id),
         storeId: req.store.id,
         managerId: req.user.id,
-      };
-
-      const result = await db.collection("products").deleteOne(productFilter);
+      });
 
       if (result.deletedCount === 0) {
         return res.status(404).json({
           success: false,
-          message: "Product not found in your store",
+          message: "Product not found or you do not own this product",
         });
       }
 
-      return res.status(200).json({
+      res.status(200).json({
         success: true,
         message: "Product deleted successfully",
       });
     } catch (error) {
-      console.error("Delete Product Error:", error);
+      console.error("Delete Product Error:", error.message);
 
-      return res.status(500).json({
+      res.status(500).json({
         success: false,
         message: "Failed to delete product",
       });

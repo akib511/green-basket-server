@@ -1,11 +1,14 @@
 ﻿import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
+import { wishlistRouter } from "./routes/wishlist.js";
 
 import { managerRouter } from "./routes/manager.js";
 import { managerDashboardRouter } from "./routes/manager-dashboard.js";
 import { categoryRouter } from "./routes/category.js";
 import { shopRouter } from "./routes/shop.js";
+import { cartRouter } from "./routes/cart.js";
+import { ordersRouter } from "./routes/orders.js";
 
 const app = express();
 
@@ -38,6 +41,9 @@ app.use("/api/manager", managerRouter);
 app.use("/api/manager/dashboard", managerDashboardRouter);
 app.use("/api/categories", categoryRouter);
 app.use("/api/shop", shopRouter);
+app.use("/api/cart", cartRouter);
+app.use("/api/orders", ordersRouter);
+app.use("/api/wishlist", wishlistRouter);
 
 app.get("/", (req, res) => {
   res.status(200).json({
