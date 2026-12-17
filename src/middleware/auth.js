@@ -11,27 +11,34 @@ async function getAuth() {
   if (!authInstance) {
     const db = getDB();
 
-    // Reuse a single MongoClient for the adapter (same DB as the app connection).
-    // This avoids creating extra connections while satisfying adapter options.
     if (!mongoClient) {
       const uri = process.env.MONGODB_URI;
+
       if (!uri) {
         throw new Error("MONGODB_URI is not set");
       }
+
       mongoClient = new MongoClient(uri);
       await mongoClient.connect();
     }
 
     authInstance = betterAuth({
-      baseURL: process.env.BETTER_AUTH_URL || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000",
+      baseURL:
+        process.env.BETTER_AUTH_URL ||
+        process.env.NEXT_PUBLIC_APP_URL ||
+        "http://localhost:3000",
+
       secret: process.env.BETTER_AUTH_SECRET,
-     database: mongodbAdapter(db, {
-  client: mongoClient,
-  usePlural: true,
-}),
+
+      database: mongodbAdapter(db, {
+        client: mongoClient,
+        usePlural: true,
+      }),
+
       emailAndPassword: {
         enabled: true,
       },
+
       user: {
         additionalFields: {
           role: {
@@ -47,6 +54,7 @@ async function getAuth() {
           },
         },
       },
+
       trustedOrigins: [
         process.env.BETTER_AUTH_URL,
         process.env.NEXT_PUBLIC_APP_URL,
@@ -111,24 +119,44 @@ export async function requireStoreOwnership(req, res, next) {
     }
 
     const db = getDB();
+    const storesCollection = db.collection("stores");
 
-    let store = await db.collection("stores").findOne({
+    let store = await storesCollection.findOne({
       managerId: req.user.id,
     });
 
-    // Auto-provision a default store for a manager account so product management works
-    // without a separate manual assignment step.
     if (!store) {
       const newStore = {
-        name: req.user.name ? `${req.user.name}'s Store` : "My Store",
+        name: req.user.name
+          ? `${req.user.name}'s Store`
+          : "My Store",
         managerId: req.user.id,
         status: "active",
         createdAt: new Date(),
         updatedAt: new Date(),
       };
 
-      const insertResult = await db.collection("stores").insertOne(newStore);
-      store = { _id: insertResult.insertedId, ...newStore };
+      try {
+        const insertResult = await storesCollection.insertOne(newStore);
+
+        store = {
+          _id: insertResult.insertedId,
+          ...newStore,
+        };
+      } catch (insertError) {
+        // Another request may have created this manager's store.
+        if (insertError.code === 11000) {
+          store = await storesCollection.findOne({
+            managerId: req.user.id,
+          });
+
+          if (!store) {
+            throw insertError;
+          }
+        } else {
+          throw insertError;
+        }
+      }
     }
 
     req.manager = {

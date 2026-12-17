@@ -7,13 +7,12 @@ const router = express.Router();
 
 const allowedRoles = ["customer", "manager"];
 
-const orderStatuses = [
-  "confirmed",
-  "processing",
-  "shipped",
-  "delivered",
-  "cancelled",
-];
+const managerStatusTransitions = {
+  pending: ["confirmed"],
+  confirmed: ["processing"],
+  processing: ["shipped"],
+  shipped: ["delivered"],
+};
 
 function checkRole(req, res) {
   if (!allowedRoles.includes(req.user?.role)) {
@@ -36,11 +35,37 @@ function calculateOrderTotal(items) {
 }
 
 function generateOrderNumber() {
-  const date = new Date();
-  const timestamp = date.getTime().toString().slice(-8);
+  const timestamp = Date.now().toString().slice(-8);
   const random = Math.floor(1000 + Math.random() * 9000);
 
   return `GB-${timestamp}-${random}`;
+}
+
+async function getManagerOrderFilter(db, managerId) {
+  const store = await db.collection("stores").findOne({
+    managerId,
+  });
+
+  const conditions = [
+    { managerId },
+  ];
+
+  // Support older orders that may not have managerId.
+  if (store) {
+    conditions.push({
+      managerId: { $exists: false },
+      storeId: store._id,
+    });
+
+    conditions.push({
+      managerId: { $exists: false },
+      storeId: store._id.toString(),
+    });
+  }
+
+  return {
+    $or: conditions,
+  };
 }
 
 // POST /api/orders
@@ -83,7 +108,6 @@ router.post("/", requireAuth, async (req, res) => {
       });
     }
 
-    // Validate cart product IDs
     const productIds = cart.items.map((item) => {
       if (!ObjectId.isValid(item.productId)) {
         throw new Error("Invalid product found in cart");
@@ -92,7 +116,6 @@ router.post("/", requireAuth, async (req, res) => {
       return new ObjectId(item.productId);
     });
 
-    // Fetch all products in one query
     const products = await productCollection
       .find({
         _id: { $in: productIds },
@@ -137,6 +160,10 @@ router.post("/", requireAuth, async (req, res) => {
         );
       }
 
+      const price = Number(
+        product.discountPrice ?? product.price
+      );
+
       const storeKey = String(product.storeId);
 
       const orderItem = {
@@ -147,13 +174,11 @@ router.post("/", requireAuth, async (req, res) => {
         storeName: product.storeName,
         managerId: product.managerId,
         categoryId: product.categoryId,
-        price: product.discountPrice ?? product.price,
+        price,
         originalPrice: product.price,
         unit: product.unit,
         quantity: cartItem.quantity,
-        subtotal:
-          (product.discountPrice ?? product.price) *
-          cartItem.quantity,
+        subtotal: price * cartItem.quantity,
       };
 
       if (!groupedOrders.has(storeKey)) {
@@ -168,7 +193,7 @@ router.post("/", requireAuth, async (req, res) => {
       groupedOrders.get(storeKey).items.push(orderItem);
     }
 
-    // Reserve stock atomically
+    // Reserve stock
     for (const cartItem of cart.items) {
       const productId = new ObjectId(cartItem.productId);
 
@@ -190,7 +215,7 @@ router.post("/", requireAuth, async (req, res) => {
 
       if (result.modifiedCount !== 1) {
         throw new Error(
-          `${cartItem.productName} is no longer available in the requested quantity`
+          `${cartItem.productName} is no longer available`
         );
       }
 
@@ -203,7 +228,6 @@ router.post("/", requireAuth, async (req, res) => {
     const now = new Date();
     const createdOrders = [];
 
-    // Create one order for each store
     for (const group of groupedOrders.values()) {
       const totalAmount = calculateOrderTotal(group.items);
 
@@ -237,6 +261,14 @@ router.post("/", requireAuth, async (req, res) => {
         paymentStatus: "unpaid",
         paymentMethod: "pending",
 
+        statusHistory: [
+          {
+            status: "pending",
+            updatedAt: now,
+            updatedBy: req.user.id,
+          },
+        ],
+
         createdAt: now,
         updatedAt: now,
       };
@@ -251,7 +283,6 @@ router.post("/", requireAuth, async (req, res) => {
       });
     }
 
-    // Clear cart after successful order creation
     await cartCollection.updateOne(
       {
         userId: req.user.id,
@@ -279,7 +310,6 @@ router.post("/", requireAuth, async (req, res) => {
   } catch (error) {
     console.error("Create Order Error:", error.message);
 
-    // Roll back reserved stock if order creation fails
     if (reservedProducts.length > 0) {
       await Promise.all(
         reservedProducts.map(({ productId, quantity }) =>
@@ -293,7 +323,6 @@ router.post("/", requireAuth, async (req, res) => {
       );
     }
 
-    // Remove partially created orders
     if (createdOrderIds.length > 0) {
       await orderCollection.deleteMany({
         _id: { $in: createdOrderIds },
@@ -308,14 +337,12 @@ router.post("/", requireAuth, async (req, res) => {
 });
 
 // GET /api/orders
-// Get logged-in customer's orders
+// Customer orders
 router.get("/", requireAuth, async (req, res) => {
   try {
     if (!checkRole(req, res)) return;
 
-    const db = getDB();
-
-    const orders = await db
+    const orders = await getDB()
       .collection("orders")
       .find({
         userId: req.user.id,
@@ -339,7 +366,7 @@ router.get("/", requireAuth, async (req, res) => {
 });
 
 // GET /api/orders/manager
-// Get manager's store orders
+// Get paid orders belonging to this manager
 router.get("/manager", requireAuth, async (req, res) => {
   try {
     if (req.user.role !== "manager") {
@@ -351,42 +378,113 @@ router.get("/manager", requireAuth, async (req, res) => {
 
     const db = getDB();
 
-    const store = await db.collection("stores").findOne({
-      managerId: req.user.id,
-    });
+    const managerFilter = await getManagerOrderFilter(
+      db,
+      req.user.id
+    );
 
-    if (!store) {
-      return res.status(404).json({
-        success: false,
-        message: "Store not found",
-      });
-    }
-
-    const orders = await db
-      .collection("orders")
+    const orders = await db.collection("orders")
       .find({
-        storeId: store._id,
+        ...managerFilter,
+        paymentStatus: "paid",
       })
       .sort({ createdAt: -1 })
       .toArray();
 
     return res.status(200).json({
       success: true,
-      message: "Store orders retrieved successfully",
+      message: "Manager orders retrieved successfully",
       data: orders,
+      totalOrders: orders.length,
     });
   } catch (error) {
     console.error("Manager Orders Error:", error.message);
 
     return res.status(500).json({
       success: false,
-      message: "Failed to retrieve store orders",
+      message: "Failed to retrieve manager orders",
+    });
+  }
+});
+
+// GET /api/orders/manager/stats
+// Manager order statistics
+router.get("/manager/stats", requireAuth, async (req, res) => {
+  try {
+    if (req.user.role !== "manager") {
+      return res.status(403).json({
+        success: false,
+        message: "Only managers can access statistics",
+      });
+    }
+
+    const db = getDB();
+
+    const managerFilter = await getManagerOrderFilter(
+      db,
+      req.user.id
+    );
+
+    const orders = await db.collection("orders")
+      .find({
+        ...managerFilter,
+        paymentStatus: "paid",
+      })
+      .toArray();
+
+    const stats = {
+      totalOrders: orders.length,
+      pendingOrders: 0,
+      confirmedOrders: 0,
+      processingOrders: 0,
+      shippedOrders: 0,
+      deliveredOrders: 0,
+      totalSales: 0,
+      pendingAmount: 0,
+    };
+
+    for (const order of orders) {
+      stats.totalSales += Number(order.totalAmount || 0);
+
+      if (order.orderStatus === "pending") {
+        stats.pendingOrders += 1;
+        stats.pendingAmount += Number(order.totalAmount || 0);
+      }
+
+      if (order.orderStatus === "confirmed") {
+        stats.confirmedOrders += 1;
+      }
+
+      if (order.orderStatus === "processing") {
+        stats.processingOrders += 1;
+      }
+
+      if (order.orderStatus === "shipped") {
+        stats.shippedOrders += 1;
+      }
+
+      if (order.orderStatus === "delivered") {
+        stats.deliveredOrders += 1;
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Manager order statistics retrieved successfully",
+      data: stats,
+    });
+  } catch (error) {
+    console.error("Manager Order Stats Error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve manager statistics",
     });
   }
 });
 
 // GET /api/orders/:id
-// Get single order details
+// Single order details
 router.get("/:id", requireAuth, async (req, res) => {
   try {
     if (!checkRole(req, res)) return;
@@ -400,9 +498,7 @@ router.get("/:id", requireAuth, async (req, res) => {
       });
     }
 
-    const db = getDB();
-
-    const order = await db.collection("orders").findOne({
+    const order = await getDB().collection("orders").findOne({
       _id: new ObjectId(id),
     });
 
@@ -414,6 +510,7 @@ router.get("/:id", requireAuth, async (req, res) => {
     }
 
     const isCustomer = order.userId === req.user.id;
+
     const isManager =
       req.user.role === "manager" &&
       String(order.managerId) === req.user.id;
@@ -454,8 +551,8 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
     }
 
     const db = getDB();
-
     const orderCollection = db.collection("orders");
+
     const order = await orderCollection.findOne({
       _id: new ObjectId(req.params.id),
       userId: req.user.id,
@@ -468,10 +565,13 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
       });
     }
 
-    if (order.orderStatus !== "pending") {
+    if (
+      order.orderStatus !== "pending" ||
+      order.paymentStatus === "paid"
+    ) {
       return res.status(400).json({
         success: false,
-        message: "Only pending orders can be cancelled",
+        message: "This order can no longer be cancelled here",
       });
     }
 
@@ -480,6 +580,7 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
         _id: order._id,
         userId: req.user.id,
         orderStatus: "pending",
+        paymentStatus: { $ne: "paid" },
       },
       {
         $set: {
@@ -496,7 +597,6 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
       });
     }
 
-    // Restore product stock
     await Promise.all(
       order.items.map((item) =>
         db.collection("products").updateOne(
@@ -527,7 +627,7 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
 });
 
 // PATCH /api/orders/manager/:id/status
-// Manager updates order status
+// Manager updates own store order
 router.patch(
   "/manager/:id/status",
   requireAuth,
@@ -550,59 +650,79 @@ router.patch(
         });
       }
 
-      if (!orderStatuses.includes(orderStatus)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid order status",
-        });
-      }
-
-      if (orderStatus === "cancelled") {
-        return res.status(400).json({
-          success: false,
-          message: "Managers cannot cancel orders through this endpoint",
-        });
-      }
-
       const db = getDB();
 
-      const store = await db.collection("stores").findOne({
-        managerId: req.user.id,
+      const managerFilter = await getManagerOrderFilter(
+        db,
+        req.user.id
+      );
+
+      const orderCollection = db.collection("orders");
+
+      const order = await orderCollection.findOne({
+        _id: new ObjectId(id),
+        ...managerFilter,
+        paymentStatus: "paid",
       });
 
-      if (!store) {
+      if (!order) {
         return res.status(404).json({
           success: false,
-          message: "Store not found",
+          message: "Paid order not found in your store",
         });
       }
 
-      const result = await db.collection("orders").updateOne(
+      const allowedNextStatuses =
+        managerStatusTransitions[order.orderStatus] || [];
+
+      if (!allowedNextStatuses.includes(orderStatus)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid status transition from ${order.orderStatus} to ${orderStatus}`,
+          allowedNextStatuses,
+        });
+      }
+
+      const now = new Date();
+
+      const result = await orderCollection.updateOne(
         {
-          _id: new ObjectId(id),
-          storeId: store._id,
-          orderStatus: {
-            $in: ["pending", "confirmed", "processing", "shipped"],
-          },
+          _id: order._id,
+          ...managerFilter,
+          paymentStatus: "paid",
+          orderStatus: order.orderStatus,
         },
         {
           $set: {
             orderStatus,
-            updatedAt: new Date(),
+            updatedAt: now,
+          },
+          $push: {
+            statusHistory: {
+              status: orderStatus,
+              updatedAt: now,
+              updatedBy: req.user.id,
+            },
           },
         }
       );
 
-      if (result.matchedCount === 0) {
-        return res.status(404).json({
+      if (result.modifiedCount !== 1) {
+        return res.status(409).json({
           success: false,
-          message: "Order not found or cannot be updated",
+          message: "Order status changed. Please refresh and try again.",
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: "Order status updated successfully",
+        message: `Order successfully marked as ${orderStatus}`,
+        data: {
+          orderId: id,
+          previousStatus: order.orderStatus,
+          orderStatus,
+          updatedAt: now,
+        },
       });
     } catch (error) {
       console.error("Update Order Status Error:", error.message);

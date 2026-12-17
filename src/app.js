@@ -1,8 +1,8 @@
 ﻿import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import { wishlistRouter } from "./routes/wishlist.js";
 
+import { wishlistRouter } from "./routes/wishlist.js";
 import { managerRouter } from "./routes/manager.js";
 import { managerDashboardRouter } from "./routes/manager-dashboard.js";
 import { categoryRouter } from "./routes/category.js";
@@ -11,6 +11,10 @@ import { cartRouter } from "./routes/cart.js";
 import { ordersRouter } from "./routes/orders.js";
 import reviewsRouter from "./routes/reviews.js";
 import productDetailsRouter from "./routes/product-details.js";
+import {
+  paymentsRouter,
+  handleStripeWebhook,
+} from "./routes/payments.js";
 
 const app = express();
 
@@ -35,6 +39,14 @@ app.use(
   })
 );
 
+// Stripe Webhook MUST receive the raw request body.
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" }),
+  handleStripeWebhook
+);
+
+// Other middleware
 app.use(express.json());
 app.use(cookieParser());
 
@@ -48,6 +60,7 @@ app.use("/api/orders", ordersRouter);
 app.use("/api/wishlist", wishlistRouter);
 app.use("/api/reviews", reviewsRouter);
 app.use("/api/product-details", productDetailsRouter);
+app.use("/api/payments", paymentsRouter);
 
 app.get("/", (req, res) => {
   res.status(200).json({
@@ -61,14 +74,9 @@ app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
 
   const message = err?.message || "Internal server error";
-  const status = message.startsWith("CORS blocked") ? 403 : 400;
+  const status = message.startsWith("CORS blocked") ? 403 : 500;
 
-  const isKnownClientError =
-    status === 403 ||
-    message.includes("Only image files are allowed") ||
-    message.includes("File too large");
-
-  return res.status(isKnownClientError ? status : 500).json({
+  return res.status(status).json({
     success: false,
     message,
   });
