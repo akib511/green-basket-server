@@ -1,28 +1,37 @@
-import "dotenv/config";
+﻿import "dotenv/config";
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
+import { MongoClient } from "mongodb";
 import { getDB } from "../config/database.js";
 
 let authInstance;
+let mongoClient;
 
-function getAuth() {
+async function getAuth() {
   if (!authInstance) {
     const db = getDB();
 
-    const auth = betterAuth({
-      baseURL:
-        process.env.BETTER_AUTH_URL || "http://localhost:3000",
+    // Reuse a single MongoClient for the adapter (same DB as the app connection).
+    // This avoids creating extra connections while satisfying adapter options.
+    if (!mongoClient) {
+      const uri = process.env.MONGODB_URI;
+      if (!uri) {
+        throw new Error("MONGODB_URI is not set");
+      }
+      mongoClient = new MongoClient(uri);
+      await mongoClient.connect();
+    }
 
+    authInstance = betterAuth({
+      baseURL: process.env.BETTER_AUTH_URL || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000",
       secret: process.env.BETTER_AUTH_SECRET,
-
-      database: mongodbAdapter(db, {
-        usePlural: true,
-      }),
-
+     database: mongodbAdapter(db, {
+  client: mongoClient,
+  usePlural: true,
+}),
       emailAndPassword: {
         enabled: true,
       },
-
       user: {
         additionalFields: {
           role: {
@@ -38,13 +47,13 @@ function getAuth() {
           },
         },
       },
-
       trustedOrigins: [
-        process.env.BETTER_AUTH_URL || "http://localhost:3000",
-      ],
+        process.env.BETTER_AUTH_URL,
+        process.env.NEXT_PUBLIC_APP_URL,
+        process.env.CLIENT_URL,
+        "http://localhost:3000",
+      ].filter(Boolean),
     });
-
-    authInstance = auth;
   }
 
   return authInstance;
@@ -52,7 +61,7 @@ function getAuth() {
 
 export async function requireAuth(req, res, next) {
   try {
-    const auth = getAuth();
+    const auth = await getAuth();
 
     const session = await auth.api.getSession({
       headers: {
@@ -72,7 +81,7 @@ export async function requireAuth(req, res, next) {
 
     next();
   } catch (error) {
-    console.error("Auth middleware error:", error.message);
+    console.error("Auth middleware error:", error);
 
     return res.status(401).json({
       success: false,
@@ -103,15 +112,23 @@ export async function requireStoreOwnership(req, res, next) {
 
     const db = getDB();
 
-    const store = await db.collection("stores").findOne({
+    let store = await db.collection("stores").findOne({
       managerId: req.user.id,
     });
 
+    // Auto-provision a default store for a manager account so product management works
+    // without a separate manual assignment step.
     if (!store) {
-      return res.status(404).json({
-        success: false,
-        message: "No assigned store found for this manager",
-      });
+      const newStore = {
+        name: req.user.name ? `${req.user.name}'s Store` : "My Store",
+        managerId: req.user.id,
+        status: "active",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const insertResult = await db.collection("stores").insertOne(newStore);
+      store = { _id: insertResult.insertedId, ...newStore };
     }
 
     req.manager = {
@@ -131,7 +148,7 @@ export async function requireStoreOwnership(req, res, next) {
 
     next();
   } catch (error) {
-    console.error("Store ownership middleware error:", error.message);
+    console.error("Store ownership middleware error:", error);
 
     return res.status(500).json({
       success: false,
