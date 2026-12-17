@@ -1,5 +1,5 @@
-import { MongoClient } from "mongodb";
 
+import { MongoClient } from "mongodb";
 
 const uri = process.env.MONGODB_URI;
 const dbName = process.env.DB_NAME;
@@ -22,11 +22,7 @@ const collections = [
 const createIndexes = async () => {
   try {
     // Users Indexes
-    await database.collection("users").createIndex(
-      { email: 1 },
-      { unique: true }
-    );
-
+    // Better Auth already creates the email unique index.
     await database.collection("users").createIndex({ role: 1 });
     await database.collection("users").createIndex({ status: 1 });
 
@@ -48,7 +44,11 @@ const createIndexes = async () => {
     await database.collection("products").createIndex({ storeId: 1 });
     await database.collection("products").createIndex({ categoryId: 1 });
     await database.collection("products").createIndex({ status: 1 });
-    await database.collection("products").createIndex({ name: "text", description: "text" });
+
+    await database.collection("products").createIndex({
+      name: "text",
+      description: "text",
+    });
 
     await database.collection("products").createIndex({
       storeId: 1,
