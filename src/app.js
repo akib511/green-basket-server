@@ -3,8 +3,9 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 
 import { managerRouter } from "./routes/manager.js";
-import { categoryRouter } from "./routes/category.js";
 import { managerDashboardRouter } from "./routes/manager-dashboard.js";
+import { categoryRouter } from "./routes/category.js";
+import { shopRouter } from "./routes/shop.js";
 
 const app = express();
 
@@ -36,6 +37,7 @@ app.use(cookieParser());
 app.use("/api/manager", managerRouter);
 app.use("/api/manager/dashboard", managerDashboardRouter);
 app.use("/api/categories", categoryRouter);
+app.use("/api/shop", shopRouter);
 
 app.get("/", (req, res) => {
   res.status(200).json({
