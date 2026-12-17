@@ -1,5 +1,4 @@
-﻿
-import express from "express";
+﻿import express from "express";
 import { ObjectId } from "mongodb";
 
 import {
@@ -12,7 +11,11 @@ import { getDB } from "../config/database.js";
 
 const router = express.Router();
 
+// ==========================================
 // GET /api/manager/me
+// Get Manager Information and Assigned Store
+// ==========================================
+
 router.get(
   "/me",
   requireAuth,
@@ -52,7 +55,53 @@ router.get(
   }
 );
 
+// ==========================================
+// GET /api/manager/products
+// Get All Products of Assigned Store
+// ==========================================
+
+router.get(
+  "/products",
+  requireAuth,
+  requireManager,
+  requireStoreOwnership,
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const products = await db
+        .collection("products")
+        .find({
+          storeId: req.store.id,
+          managerId: req.user.id,
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).json({
+        success: true,
+        message: "Store products retrieved successfully",
+        data: {
+          products,
+          totalProducts: products.length,
+        },
+      });
+    } catch (error) {
+      console.error("Get Manager Products Error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to retrieve store products",
+      });
+    }
+  }
+);
+
+// ==========================================
 // POST /api/manager/products
+// Add New Product
+// ==========================================
+
 router.post(
   "/products",
   requireAuth,
@@ -112,9 +161,7 @@ router.post(
         });
       }
 
-      if (
-        !["http:", "https:"].includes(parsedImageUrl.protocol)
-      ) {
+      if (!["http:", "https:"].includes(parsedImageUrl.protocol)) {
         return res.status(400).json({
           success: false,
           message: "Image URL must use HTTP or HTTPS",
