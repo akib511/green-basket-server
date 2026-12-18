@@ -4,6 +4,7 @@ import cookieParser from "cookie-parser";
 
 import { wishlistRouter } from "./routes/wishlist.js";
 import { managerRouter } from "./routes/manager.js";
+import { adminRouter } from "./routes/admin.js";
 import { managerDashboardRouter } from "./routes/manager-dashboard.js";
 import { categoryRouter } from "./routes/category.js";
 import { shopRouter } from "./routes/shop.js";
@@ -53,6 +54,7 @@ app.use(cookieParser());
 // Routes
 app.use("/api/manager", managerRouter);
 app.use("/api/manager/dashboard", managerDashboardRouter);
+app.use("/api/admin", adminRouter);
 app.use("/api/categories", categoryRouter);
 app.use("/api/shop", shopRouter);
 app.use("/api/cart", cartRouter);

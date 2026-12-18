@@ -189,9 +189,21 @@ export function requireApprovedStore(req, res, next) {
   next();
 }
 
+// Verify admin role
+export function requireAdmin(req, res, next) {
+  if (!req.user || req.user.role !== "admin") {
+    return res.status(403).json({
+      success: false,
+      message: "Forbidden - admin role required",
+    });
+  }
+  next();
+}
+
 export default {
   requireAuth,
   requireManager,
   requireStoreOwnership,
   requireApprovedStore,
+  requireAdmin,
 };

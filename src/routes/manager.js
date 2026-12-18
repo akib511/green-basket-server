@@ -234,6 +234,7 @@ router.get("/store", ...managerMiddleware, async (req, res) => {
               contactNumber: store.contactNumber || "",
               category: store.category || "",
               status: store.status || "pending",
+              registrationStatus: store.registrationStatus || "pending",
               rejectionReason: store.rejectionReason || "",
               createdAt: store.createdAt,
               updatedAt: store.updatedAt,
@@ -330,13 +331,13 @@ router.post("/store", ...managerMiddleware, async (req, res) => {
       managerId: req.user.id,
     });
 
-    // An already approved store should not be re-registered
-    // through the initial onboarding endpoint.
+    // An already approved store should be updated via PUT /api/manager/store.
     if (existingStore?.status === "active" &&
         existingStore?.registrationStatus === "approved") {
       return res.status(409).json({
         success: false,
-        message: "Your store is already approved",
+        message: "Your store is already approved. Use the store update option to edit details.",
+        code: "STORE_ALREADY_APPROVED",
       });
     }
 
@@ -405,6 +406,106 @@ router.post("/store", ...managerMiddleware, async (req, res) => {
   }
 });
 
+
+// PUT /api/manager/store
+// Update an approved store's details (name, logo, description, etc.)
+router.put("/store", ...managerMiddleware, async (req, res) => {
+  try {
+    const { name, description, logoURL, address, contactNumber, category } = req.body;
+
+    if (
+      typeof name !== "string" ||
+      typeof description !== "string" ||
+      typeof address !== "string" ||
+      typeof contactNumber !== "string" ||
+      typeof category !== "string"
+    ) {
+      return res.status(400).json({ success: false, message: "Please provide all required store information" });
+    }
+
+    const cleanName = name.trim();
+    const cleanDescription = description.trim();
+    const cleanLogoURL = typeof logoURL === "string" ? logoURL.trim() : "";
+    const cleanAddress = address.trim();
+    const cleanContactNumber = contactNumber.trim();
+    const cleanCategory = category.trim();
+
+    if (
+      cleanName.length < 2 || cleanName.length > 100 ||
+      cleanDescription.length < 10 || cleanDescription.length > 1000 ||
+      cleanAddress.length < 5 ||
+      cleanContactNumber.length < 7 || cleanContactNumber.length > 20 ||
+      !cleanCategory
+    ) {
+      return res.status(400).json({ success: false, message: "Please provide valid store information" });
+    }
+
+    if (!/^\+?[0-9\s-]{7,20}$/.test(cleanContactNumber)) {
+      return res.status(400).json({ success: false, message: "Please provide a valid contact number" });
+    }
+
+    if (cleanLogoURL) {
+      try {
+        const imageURL = new URL(cleanLogoURL);
+        if (!["http:", "https:"].includes(imageURL.protocol)) throw new Error("Invalid URL");
+      } catch {
+        return res.status(400).json({ success: false, message: "Please provide a valid HTTP or HTTPS logo URL" });
+      }
+    }
+
+    const db = getDB();
+    const storesCollection = db.collection("stores");
+    const existingStore = await storesCollection.findOne({ managerId: req.user.id });
+
+    if (!existingStore) {
+      return res.status(404).json({ success: false, message: "Store not found. Please register your store first." });
+    }
+
+    if (!(existingStore.status === "active" && existingStore.registrationStatus === "approved")) {
+      return res.status(403).json({ success: false, message: "Only approved stores can be updated." });
+    }
+
+    const now = new Date();
+    const update = {
+      name: cleanName,
+      description: cleanDescription,
+      logoURL: cleanLogoURL,
+      address: cleanAddress,
+      contactNumber: cleanContactNumber,
+      category: cleanCategory,
+      managerName: req.user.name || existingStore.managerName || "",
+      managerEmail: req.user.email || existingStore.managerEmail || "",
+      updatedAt: now,
+    };
+
+    await storesCollection.updateOne({ _id: existingStore._id, managerId: req.user.id }, { $set: update });
+    const store = await storesCollection.findOne({ _id: existingStore._id });
+
+    res.status(200).json({
+      success: true,
+      message: "Store details updated successfully.",
+      data: {
+        store: {
+          id: store._id,
+          name: store.name || "",
+          description: store.description || "",
+          logoURL: store.logoURL || "",
+          address: store.address || "",
+          contactNumber: store.contactNumber || "",
+          category: store.category || "",
+          status: store.status || "pending",
+          registrationStatus: store.registrationStatus || "pending",
+          rejectionReason: store.rejectionReason || "",
+          createdAt: store.createdAt,
+          updatedAt: store.updatedAt,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Update Manager Store Error:", error.message);
+    res.status(500).json({ success: false, message: "Failed to update store details" });
+  }
+});
 // GET /api/manager/products
 router.get("/products", ...approvedStoreMiddleware, async (req, res) => {
   try {
