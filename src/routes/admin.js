@@ -943,6 +943,7 @@ router.get(
           spent: stats?.totalSpent || 0,
           joined: user.createdAt || null,
           status: stats?.totalOrders ? "With Orders" : "No Orders",
+          role: "customer",
         };
       });
 
@@ -967,6 +968,23 @@ router.get(
           hasNextPage: page * limit < filteredCount,
           hasPreviousPage: page > 1,
         },
+        data: {
+          summary: {
+            totalCustomers,
+            customersWithOrders: customersWithOrdersCount,
+            customersWithoutOrders,
+            newCustomers,
+          },
+          customers,
+          pagination: {
+            currentPage: page,
+            limit,
+            totalCustomers: filteredCount,
+            totalPages: Math.ceil(filteredCount / limit),
+            hasNextPage: page * limit < filteredCount,
+            hasPreviousPage: page > 1,
+          },
+        },
       });
     } catch (error) {
       console.error("Admin Customers Error:", error);
@@ -974,6 +992,287 @@ router.get(
       return res.status(500).json({
         success: false,
         message: "Failed to retrieve customers",
+      });
+    }
+  }
+);
+
+// ============================================
+// GET /api/admin/managers
+// Admin Manager Management
+// ============================================
+
+router.get(
+  "/managers",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const usersCollection = db.collection("users");
+      const storesCollection = db.collection("stores");
+      const ordersCollection = db.collection("orders");
+
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
+      const skip = (page - 1) * limit;
+      const search = String(req.query.search || "").trim();
+
+      const filter = { role: "manager" };
+
+      if (search) {
+        const regex = new RegExp(
+          search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+          "i"
+        );
+
+        filter.$or = [{ name: regex }, { email: regex }];
+      }
+
+      const startOfMonth = new Date(
+        new Date().getFullYear(),
+        new Date().getMonth(),
+        1
+      );
+
+      const [totalManagers, newManagers, managersWithStore, filteredCount] =
+        await Promise.all([
+          usersCollection.countDocuments({ role: "manager" }),
+          usersCollection.countDocuments({
+            role: "manager",
+            createdAt: { $gte: startOfMonth },
+          }),
+          storesCollection.countDocuments({ managerId: { $exists: true, $ne: "" } }),
+          usersCollection.countDocuments(filter),
+        ]);
+
+      const users = await usersCollection
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray();
+
+      const managerIds = users.map((user) => user.id || user._id.toString());
+
+      const [stores, orderStats] = await Promise.all([
+        storesCollection
+          .find({ managerId: { $in: managerIds } })
+          .project({
+            name: 1,
+            storeName: 1,
+            managerId: 1,
+            status: 1,
+            registrationStatus: 1,
+            logoURL: 1,
+            address: 1,
+            phone: 1,
+          })
+          .toArray(),
+        ordersCollection
+          .aggregate([
+            {
+              $match: {
+                managerId: { $in: managerIds },
+              },
+            },
+            {
+              $group: {
+                _id: "$managerId",
+                totalOrders: { $sum: 1 },
+                totalRevenue: {
+                  $sum: {
+                    $cond: [
+                      { $eq: ["$paymentStatus", "paid"] },
+                      { $ifNull: ["$totalAmount", 0] },
+                      0,
+                    ],
+                  },
+                },
+              },
+            },
+          ])
+          .toArray(),
+      ]);
+
+      const storeMap = new Map(
+        stores.map((store) => [String(store.managerId), store])
+      );
+      const orderStatsMap = new Map(
+        orderStats.map((item) => [String(item._id), item])
+      );
+
+      const managers = users.map((user) => {
+        const userId = user.id || user._id.toString();
+        const store = storeMap.get(userId);
+        const stats = orderStatsMap.get(userId);
+        const storeName = store?.name || store?.storeName || "";
+
+        return {
+          id: userId,
+          name: user.name || "Unknown",
+          email: user.email || "",
+          phone: store?.phone || "",
+          image: user.image || user.photoURL || "",
+          location: store?.address || "Not available",
+          storeName: storeName || "No store yet",
+          storeStatus: store
+            ? store.registrationStatus || store.status || "pending"
+            : "no_store",
+          orders: stats?.totalOrders || 0,
+          spent: stats?.totalRevenue || 0,
+          joined: user.createdAt || null,
+          status: store ? "Has Store" : "No Store",
+          role: "manager",
+        };
+      });
+
+      const summary = {
+        totalManagers,
+        managersWithStore,
+        managersWithoutStore: Math.max(0, totalManagers - managersWithStore),
+        newManagers,
+      };
+
+      const pagination = {
+        currentPage: page,
+        limit,
+        totalManagers: filteredCount,
+        totalPages: Math.ceil(filteredCount / limit),
+        hasNextPage: page * limit < filteredCount,
+        hasPreviousPage: page > 1,
+      };
+
+      return res.status(200).json({
+        success: true,
+        message: "Managers retrieved successfully",
+        summary,
+        managers,
+        pagination,
+        data: { summary, managers, pagination },
+      });
+    } catch (error) {
+      console.error("Admin Managers Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve managers",
+      });
+    }
+  }
+);
+
+// ============================================
+// PATCH /api/admin/users/:id/role
+// Admin can change a user role between customer and manager
+// ============================================
+
+router.patch(
+  "/users/:id/role",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const usersCollection = db.collection("users");
+
+      const { id } = req.params;
+      const nextRole = String(req.body?.role || "").trim().toLowerCase();
+      const allowedRoles = ["customer", "manager"];
+
+      if (!allowedRoles.includes(nextRole)) {
+        return res.status(400).json({
+          success: false,
+          message: "Role must be either customer or manager.",
+        });
+      }
+
+      const isObjectId = ObjectId.isValid(id);
+      const user = await usersCollection.findOne({
+        $or: [
+          { id },
+          ...(isObjectId ? [{ _id: new ObjectId(id) }] : []),
+        ],
+      });
+
+      if (!user) {
+        return res.status(404).json({
+          success: false,
+          message: "User not found.",
+        });
+      }
+
+      const currentRole = String(user.role || "customer").toLowerCase();
+
+      if (currentRole === "admin") {
+        return res.status(403).json({
+          success: false,
+          message: "Admin role cannot be changed from this panel.",
+        });
+      }
+
+      if (!allowedRoles.includes(currentRole)) {
+        return res.status(400).json({
+          success: false,
+          message: "This user role cannot be changed.",
+        });
+      }
+
+      const requesterId = String(req.user?.id || "");
+      const targetId = String(user.id || user._id.toString());
+      if (requesterId && requesterId === targetId) {
+        return res.status(400).json({
+          success: false,
+          message: "You cannot change your own role.",
+        });
+      }
+
+      if (currentRole === nextRole) {
+        return res.status(200).json({
+          success: true,
+          message: `User is already a ${nextRole}.`,
+          data: {
+            user: {
+              id: targetId,
+              name: user.name || "Unknown",
+              email: user.email || "",
+              role: currentRole,
+            },
+          },
+        });
+      }
+
+      const now = new Date();
+      await usersCollection.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            role: nextRole,
+            updatedAt: now,
+          },
+        }
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: `Role updated to ${nextRole} successfully.`,
+        data: {
+          user: {
+            id: targetId,
+            name: user.name || "Unknown",
+            email: user.email || "",
+            previousRole: currentRole,
+            role: nextRole,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Update User Role Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update user role.",
       });
     }
   }
