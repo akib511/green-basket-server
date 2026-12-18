@@ -1734,4 +1734,357 @@ router.post(
     }
   }
 );
+// ============================================
+// GET /api/admin/categories
+// Admin Category Management
+// ============================================
+
+router.get("/categories", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+
+    const categories = await db
+      .collection("categories")
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const products = await db
+      .collection("products")
+      .find({}, { projection: { categoryId: 1, categoryName: 1 } })
+      .toArray();
+
+    const productCounts = new Map();
+
+    products.forEach((product) => {
+      const categoryId = product.categoryId?.toString();
+
+      if (categoryId) {
+        productCounts.set(
+          categoryId,
+          (productCounts.get(categoryId) || 0) + 1
+        );
+      }
+    });
+
+    const formattedCategories = categories.map((category) => {
+      const id = category._id.toString();
+
+      const productCount =
+        productCounts.get(id) ||
+        products.filter(
+          (product) =>
+            !product.categoryId &&
+            product.categoryName === category.name
+        ).length;
+
+      return {
+        id,
+        name: category.name || "",
+        description: category.description || "",
+        products: productCount,
+        status:
+          category.status?.toLowerCase() === "inactive"
+            ? "Inactive"
+            : "Active",
+        icon: category.icon || "apple",
+      };
+    });
+
+    const summary = {
+      totalCategories: formattedCategories.length,
+      activeCategories: formattedCategories.filter(
+        (category) => category.status === "Active"
+      ).length,
+      totalProducts: products.length,
+      emptyCategories: formattedCategories.filter(
+        (category) => category.products === 0
+      ).length,
+    };
+
+    res.status(200).json({
+      success: true,
+      summary,
+      categories: formattedCategories,
+    });
+  } catch (error) {
+    console.error("Get Admin Categories Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch categories.",
+    });
+  }
+});
+
+// ============================================
+// POST /api/admin/categories
+// Create New Category
+// ============================================
+
+router.post("/categories", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+
+    const { name, description, icon } = req.body;
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Category name is required.",
+      });
+    }
+
+    const trimmedName = name.trim();
+
+    const existingCategory = await db.collection("categories").findOne(
+      { name: trimmedName },
+      { collation: { locale: "en", strength: 2 } }
+    );
+
+    if (existingCategory) {
+      return res.status(409).json({
+        success: false,
+        message: "A category with this name already exists.",
+      });
+    }
+
+    const newCategory = {
+      name: trimmedName,
+      description: description?.trim() || "",
+      icon: icon || "apple",
+      status: "Active",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await db
+      .collection("categories")
+      .insertOne(newCategory);
+
+    res.status(201).json({
+      success: true,
+      message: "Category created successfully.",
+      category: {
+        id: result.insertedId.toString(),
+        name: newCategory.name,
+        description: newCategory.description,
+        products: 0,
+        status: newCategory.status,
+        icon: newCategory.icon,
+      },
+    });
+  } catch (error) {
+    console.error("Create Admin Category Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to create category.",
+    });
+  }
+});
+
+// ============================================
+// PUT /api/admin/categories/:id
+// Update Category
+// ============================================
+
+router.put("/categories/:id", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+    const { id } = req.params;
+    const { name, description, icon } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid category ID.",
+      });
+    }
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Category name is required.",
+      });
+    }
+
+    const categoryId = new ObjectId(id);
+    const trimmedName = name.trim();
+
+    const existingCategory = await db.collection("categories").findOne({
+      _id: { $ne: categoryId },
+      name: { $regex: `^${trimmedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" },
+    });
+
+    if (existingCategory) {
+      return res.status(409).json({
+        success: false,
+        message: "A category with this name already exists.",
+      });
+    }
+
+    const result = await db.collection("categories").updateOne(
+      { _id: categoryId },
+      {
+        $set: {
+          name: trimmedName,
+          description: description?.trim() || "",
+          icon: icon || "apple",
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Category not found.",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Category updated successfully.",
+    });
+  } catch (error) {
+    console.error("Update Admin Category Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to update category.",
+    });
+  }
+});
+
+
+// ============================================
+// DELETE /api/admin/categories/:id
+// Delete Category
+// ============================================
+
+router.delete(
+  "/categories/:id",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid category ID.",
+        });
+      }
+
+      const categoryId = new ObjectId(id);
+
+      const category = await db.collection("categories").findOne({
+        _id: categoryId,
+      });
+
+      if (!category) {
+        return res.status(404).json({
+          success: false,
+          message: "Category not found.",
+        });
+      }
+
+      const productCount = await db.collection("products").countDocuments({
+        $or: [
+          { categoryId },
+          { categoryId: id },
+          { categoryName: category.name },
+        ],
+      });
+
+      if (productCount > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot delete this category. ${productCount} product(s) are assigned to it.`,
+        });
+      }
+
+      await db.collection("categories").deleteOne({
+        _id: categoryId,
+      });
+
+      res.status(200).json({
+        success: true,
+        message: "Category deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Delete Admin Category Error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to delete category.",
+      });
+    }
+  }
+);
+
+// ============================================
+// PATCH /api/admin/categories/:id/status
+// Toggle Category Status
+// ============================================
+
+router.patch(
+  "/categories/:id/status",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const { id } = req.params;
+      const { status } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid category ID.",
+        });
+      }
+
+      if (!["Active", "Inactive"].includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Status must be Active or Inactive.",
+        });
+      }
+
+      const result = await db.collection("categories").updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Category not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: `Category ${status.toLowerCase()} successfully.`,
+        status,
+      });
+    } catch (error) {
+      console.error("Update Category Status Error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to update category status.",
+      });
+    }
+  }
+);
 export { router as adminRouter };
