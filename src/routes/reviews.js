@@ -1,3 +1,4 @@
+
 import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
@@ -9,9 +10,7 @@ router.use(requireAuth);
 
 const allowedRoles = ["customer", "manager"];
 
-const getUserId = (user) => {
-  return user.id || user._id;
-};
+const getUserId = (user) => String(user.id || user._id);
 
 const toObjectId = (id) => {
   if (!id || !ObjectId.isValid(String(id))) return null;
@@ -26,34 +25,59 @@ const sameId = (first, second) => {
   return String(first) === String(second);
 };
 
+const checkRole = (req, res) => {
+  if (!allowedRoles.includes(req.user?.role)) {
+    res.status(403).json({
+      success: false,
+      message: "Access denied.",
+    });
+
+    return false;
+  }
+
+  return true;
+};
+
+// Supports both old ObjectId and new String user IDs.
+const getUserIdFilter = (userId) => {
+  const values = [userId];
+
+  const objectId = toObjectId(userId);
+
+  if (objectId) {
+    values.push(objectId);
+  }
+
+  return { $in: values };
+};
+
 // GET: Products eligible for review
 router.get("/eligible-products", async (req, res) => {
   try {
-    if (!allowedRoles.includes(req.user.role)) {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied.",
-      });
-    }
+    if (!checkRole(req, res)) return;
 
     const db = getDB();
-    const userId = toObjectId(getUserId(req.user));
+    const userId = getUserId(req.user);
 
     const orders = await db.collection("orders")
       .find({
         userId,
         orderStatus: "delivered",
+        paymentStatus: "paid",
       })
       .sort({ createdAt: -1 })
       .toArray();
 
     const reviews = await db.collection("reviews")
-      .find({ userId })
+      .find({
+        userId: getUserIdFilter(userId),
+      })
       .toArray();
 
     const reviewedKeys = new Set(
       reviews.map(
-        (review) => `${review.orderId}_${review.productId}`
+        (review) =>
+          `${String(review.orderId)}_${String(review.productId)}`
       )
     );
 
@@ -65,20 +89,26 @@ router.get("/eligible-products", async (req, res) => {
 
         if (!productId) continue;
 
-        const reviewKey = `${order._id}_${productId}`;
-
         const product = await db.collection("products").findOne({
           _id: productId,
         });
 
-        if (!product) continue;
+        const reviewKey = `${String(order._id)}_${String(productId)}`;
 
         eligibleProducts.push({
-          productId: String(product._id),
+          productId: String(productId),
           orderId: String(order._id),
-          productName: product.name || product.productName || item.name,
-          imageUrl: product.imageUrl || item.imageUrl || "",
-          price: product.price ?? item.price ?? 0,
+          productName:
+            product?.name ||
+            product?.productName ||
+            item.productName ||
+            item.name ||
+            "Product",
+          imageUrl:
+            product?.imageUrl ||
+            item.imageUrl ||
+            "",
+          price: product?.price ?? item.price ?? 0,
           orderNumber: order.orderNumber,
           deliveredAt: order.updatedAt || order.createdAt,
           reviewed: reviewedKeys.has(reviewKey),
@@ -103,29 +133,33 @@ router.get("/eligible-products", async (req, res) => {
 // GET: My reviews
 router.get("/my", async (req, res) => {
   try {
-    if (!allowedRoles.includes(req.user.role)) {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied.",
-      });
-    }
+    if (!checkRole(req, res)) return;
 
     const db = getDB();
-    const userId = toObjectId(getUserId(req.user));
+    const userId = getUserId(req.user);
 
     const reviews = await db.collection("reviews")
-      .find({ userId })
+      .find({
+        userId: getUserIdFilter(userId),
+      })
       .sort({ createdAt: -1 })
       .toArray();
 
-    const productIds = reviews.map((review) => review.productId);
+    const productIds = reviews
+      .map((review) => toObjectId(review.productId))
+      .filter(Boolean);
 
-    const products = await db.collection("products")
-      .find({ _id: { $in: productIds } })
-      .toArray();
+    const products = productIds.length
+      ? await db.collection("products")
+          .find({ _id: { $in: productIds } })
+          .toArray()
+      : [];
 
     const productMap = new Map(
-      products.map((product) => [String(product._id), product])
+      products.map((product) => [
+        String(product._id),
+        product,
+      ])
     );
 
     const result = reviews.map((review) => {
@@ -133,7 +167,10 @@ router.get("/my", async (req, res) => {
 
       return {
         ...review,
-        productName: product?.name || product?.productName || "Product unavailable",
+        productName:
+          product?.name ||
+          product?.productName ||
+          "Product unavailable",
         imageUrl: product?.imageUrl || "",
       };
     });
@@ -155,18 +192,13 @@ router.get("/my", async (req, res) => {
 // POST: Create review
 router.post("/", async (req, res) => {
   try {
-    if (!allowedRoles.includes(req.user.role)) {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied.",
-      });
-    }
+    if (!checkRole(req, res)) return;
 
     const { productId, orderId, rating, comment } = req.body;
 
     const productObjectId = toObjectId(productId);
     const orderObjectId = toObjectId(orderId);
-    const userId = toObjectId(getUserId(req.user));
+    const userId = getUserId(req.user);
 
     if (!productObjectId || !orderObjectId) {
       return res.status(400).json({
@@ -175,24 +207,25 @@ router.post("/", async (req, res) => {
       });
     }
 
-    if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5) {
+    if (
+      !Number.isInteger(Number(rating)) ||
+      Number(rating) < 1 ||
+      Number(rating) > 5
+    ) {
       return res.status(400).json({
         success: false,
         message: "Rating must be between 1 and 5.",
       });
     }
 
-    if (typeof comment !== "string" || !comment.trim()) {
+    if (
+      typeof comment !== "string" ||
+      !comment.trim() ||
+      comment.trim().length > 1000
+    ) {
       return res.status(400).json({
         success: false,
-        message: "Please write a review comment.",
-      });
-    }
-
-    if (comment.trim().length > 1000) {
-      return res.status(400).json({
-        success: false,
-        message: "Review cannot exceed 1000 characters.",
+        message: "Please write a valid review comment.",
       });
     }
 
@@ -202,6 +235,7 @@ router.post("/", async (req, res) => {
       _id: orderObjectId,
       userId,
       orderStatus: "delivered",
+      paymentStatus: "paid",
     });
 
     if (!order) {
@@ -223,7 +257,7 @@ router.post("/", async (req, res) => {
     }
 
     const existingReview = await db.collection("reviews").findOne({
-      userId,
+      userId: getUserIdFilter(userId),
       productId: productObjectId,
       orderId: orderObjectId,
     });
@@ -246,14 +280,16 @@ router.post("/", async (req, res) => {
       });
     }
 
+    const now = new Date();
+
     const review = {
       userId,
       productId: productObjectId,
       orderId: orderObjectId,
       rating: Number(rating),
       comment: comment.trim(),
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      createdAt: now,
+      updatedAt: now,
     };
 
     const result = await db.collection("reviews").insertOne(review);
@@ -281,15 +317,10 @@ router.post("/", async (req, res) => {
 // PUT: Update own review
 router.put("/:id", async (req, res) => {
   try {
-    if (!allowedRoles.includes(req.user.role)) {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied.",
-      });
-    }
+    if (!checkRole(req, res)) return;
 
     const reviewId = toObjectId(req.params.id);
-    const userId = toObjectId(getUserId(req.user));
+    const userId = getUserId(req.user);
     const { rating, comment } = req.body;
 
     if (!reviewId) {
@@ -299,26 +330,32 @@ router.put("/:id", async (req, res) => {
       });
     }
 
-    if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5) {
+    if (
+      !Number.isInteger(Number(rating)) ||
+      Number(rating) < 1 ||
+      Number(rating) > 5
+    ) {
       return res.status(400).json({
         success: false,
         message: "Rating must be between 1 and 5.",
       });
     }
 
-    if (typeof comment !== "string" || !comment.trim() || comment.trim().length > 1000) {
+    if (
+      typeof comment !== "string" ||
+      !comment.trim() ||
+      comment.trim().length > 1000
+    ) {
       return res.status(400).json({
         success: false,
         message: "Please provide a valid review comment.",
       });
     }
 
-    const db = getDB();
-
-    const result = await db.collection("reviews").updateOne(
+    const result = await getDB().collection("reviews").updateOne(
       {
         _id: reviewId,
-        userId,
+        userId: getUserIdFilter(userId),
       },
       {
         $set: {
@@ -353,15 +390,10 @@ router.put("/:id", async (req, res) => {
 // DELETE: Delete own review
 router.delete("/:id", async (req, res) => {
   try {
-    if (!allowedRoles.includes(req.user.role)) {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied.",
-      });
-    }
+    if (!checkRole(req, res)) return;
 
     const reviewId = toObjectId(req.params.id);
-    const userId = toObjectId(getUserId(req.user));
+    const userId = getUserId(req.user);
 
     if (!reviewId) {
       return res.status(400).json({
@@ -372,7 +404,7 @@ router.delete("/:id", async (req, res) => {
 
     const result = await getDB().collection("reviews").deleteOne({
       _id: reviewId,
-      userId,
+      userId: getUserIdFilter(userId),
     });
 
     if (!result.deletedCount) {
