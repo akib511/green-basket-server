@@ -2087,4 +2087,87 @@ router.patch(
     }
   }
 );
+
+// GET /api/admin/transactions
+router.get("/transactions", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+
+    const orders = await db
+      .collection("orders")
+      .find({
+        paymentMethod: { $exists: true, $ne: "" },
+      })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const users = await db
+      .collection("users")
+      .find({})
+      .project({
+        id: 1,
+        name: 1,
+        email: 1,
+      })
+      .toArray();
+
+    const userMap = new Map(
+      users.map((user) => [String(user.id), user])
+    );
+
+    const transactions = orders.map((order) => {
+      const user = userMap.get(String(order.userId));
+
+      return {
+        id: order._id.toString(),
+        transactionId:
+          order.stripePaymentIntentId ||
+          order.stripeSessionId ||
+          order.orderNumber,
+        orderId: order.orderNumber || order._id.toString(),
+        customerName:
+          order.customerName || user?.name || "Unknown",
+        customerEmail: user?.email || "",
+        amount: Number(order.totalAmount || 0),
+        paymentMethod: order.paymentMethod || "unknown",
+        paymentStatus: order.paymentStatus || "pending",
+        createdAt: order.paidAt || order.createdAt,
+      };
+    });
+
+    const successfulStatuses = ["paid", "success", "successful", "completed"];
+    const failedStatuses = ["failed"];
+
+    const successfulTransactions = transactions.filter((transaction) =>
+      successfulStatuses.includes(transaction.paymentStatus.toLowerCase())
+    );
+
+    const failedTransactions = transactions.filter((transaction) =>
+      failedStatuses.includes(transaction.paymentStatus.toLowerCase())
+    );
+
+    const totalRevenue = successfulTransactions.reduce(
+      (total, transaction) => total + transaction.amount,
+      0
+    );
+
+    return res.status(200).json({
+      success: true,
+      summary: {
+        totalTransactions: transactions.length,
+        totalRevenue,
+        successfulTransactions: successfulTransactions.length,
+        failedTransactions: failedTransactions.length,
+      },
+      transactions,
+    });
+  } catch (error) {
+    console.error("Admin Transactions Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Failed to fetch transactions",
+    });
+  }
+});
 export { router as adminRouter };
