@@ -6,8 +6,11 @@ import { requireAuth, requireAdmin } from "../middleware/auth.js";
 
 const router = express.Router();
 
+// ============================================
 // GET /api/admin/overview
-// Get real statistics for Admin Dashboard
+// Admin Dashboard Overview
+// ============================================
+
 router.get("/overview", requireAuth, requireAdmin, async (req, res) => {
   try {
     const db = getDB();
@@ -41,33 +44,23 @@ router.get("/overview", requireAuth, requireAdmin, async (req, res) => {
       revenueAnalytics,
     ] = await Promise.all([
       users.countDocuments({}),
-
       users.countDocuments({ role: "customer" }),
-
       users.countDocuments({ role: "manager" }),
-
       stores.countDocuments({}),
-
       stores.countDocuments({
         $or: [
           { registrationStatus: "pending" },
           { status: "pending" },
         ],
       }),
-
       stores.countDocuments({
         status: "active",
         registrationStatus: "approved",
       }),
-
       products.countDocuments({}),
-
       orders.countDocuments({}),
-
       orders.countDocuments({ orderStatus: "pending" }),
-
       orders.countDocuments({ orderStatus: "delivered" }),
-
       orders.countDocuments({ paymentStatus: "paid" }),
 
       orders
@@ -79,6 +72,7 @@ router.get("/overview", requireAuth, requireAdmin, async (req, res) => {
           customerName: 1,
           customerPhone: 1,
           storeName: 1,
+          items: 1,
           totalAmount: 1,
           orderStatus: 1,
           paymentStatus: 1,
@@ -117,9 +111,7 @@ router.get("/overview", requireAuth, requireAdmin, async (req, res) => {
               month: { $month: "$createdAt" },
             },
             revenue: {
-              $sum: {
-                $ifNull: ["$totalAmount", 0],
-              },
+              $sum: { $ifNull: ["$totalAmount", 0] },
             },
             orders: { $sum: 1 },
           },
@@ -133,28 +125,18 @@ router.get("/overview", requireAuth, requireAdmin, async (req, res) => {
       ]).toArray(),
     ]);
 
-    // Total revenue from successfully paid orders
     const revenueResult = await orders.aggregate([
-      {
-        $match: {
-          paymentStatus: "paid",
-        },
-      },
+      { $match: { paymentStatus: "paid" } },
       {
         $group: {
           _id: null,
           totalRevenue: {
-            $sum: {
-              $ifNull: ["$totalAmount", 0],
-            },
+            $sum: { $ifNull: ["$totalAmount", 0] },
           },
         },
       },
     ]).toArray();
 
-    const totalRevenue = revenueResult[0]?.totalRevenue || 0;
-
-    // Fill missing months with zero values
     const monthlyRevenue = [];
 
     for (let i = 0; i < 6; i++) {
@@ -208,7 +190,7 @@ router.get("/overview", requireAuth, requireAdmin, async (req, res) => {
           paid: paidOrders,
         },
         revenue: {
-          total: totalRevenue,
+          total: revenueResult[0]?.totalRevenue || 0,
           monthly: monthlyRevenue,
         },
         recentOrders,
@@ -225,32 +207,275 @@ router.get("/overview", requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
-// GET /api/admin/stores
-router.get("/stores", requireAuth, requireAdmin, async (req, res) => {
+// ============================================
+// GET /api/admin/orders
+// Get All Orders with Search, Filter & Pagination
+// ============================================
+
+router.get("/orders", requireAuth, requireAdmin, async (req, res) => {
   try {
     const db = getDB();
 
-    const stores = await db
+    const orderCollection = db.collection("orders");
+    const userCollection = db.collection("users");
+
+    const page = Math.max(1, Number.parseInt(req.query.page) || 1);
+    const limit = Math.min(
+      50,
+      Math.max(1, Number.parseInt(req.query.limit) || 10)
+    );
+
+    const skip = (page - 1) * limit;
+
+    const search = String(req.query.search || "").trim();
+    const status = String(req.query.status || "all").toLowerCase();
+    const paymentStatus = String(
+      req.query.paymentStatus || "all"
+    ).toLowerCase();
+
+    const filter = {};
+
+    if (status !== "all") {
+      filter.orderStatus = status;
+    }
+
+    if (paymentStatus !== "all") {
+      filter.paymentStatus = paymentStatus;
+    }
+
+    // Search matching orders
+    if (search) {
+      const escapedSearch = search.replace(
+        /[.*+?^${}()|[\]\\]/g,
+        "\\$&"
+      );
+
+      const regex = new RegExp(escapedSearch, "i");
+
+      filter.$or = [
+        { orderNumber: regex },
+        { customerName: regex },
+        { customerPhone: regex },
+        { storeName: regex },
+      ];
+    }
+
+    const [
+      totalOrders,
+      filteredOrders,
+      totalCount,
+      pendingCount,
+      processingCount,
+      deliveredCount,
+      cancelledCount,
+      paidCount,
+    ] = await Promise.all([
+      orderCollection.countDocuments({}),
+
+      orderCollection
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+
+      orderCollection.countDocuments(filter),
+
+      orderCollection.countDocuments({
+        orderStatus: "pending",
+      }),
+
+      orderCollection.countDocuments({
+        orderStatus: "processing",
+      }),
+
+      orderCollection.countDocuments({
+        orderStatus: "delivered",
+      }),
+
+      orderCollection.countDocuments({
+        orderStatus: "cancelled",
+      }),
+
+      orderCollection.countDocuments({
+        paymentStatus: "paid",
+      }),
+    ]);
+
+    // Retrieve customer emails
+    const userIds = [
+      ...new Set(
+        filteredOrders
+          .map((order) => String(order.userId || ""))
+          .filter(Boolean)
+      ),
+    ];
+
+    const possibleObjectIds = userIds
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id));
+
+    const customerUsers = userIds.length
+      ? await userCollection.find({
+          $or: [
+            { id: { $in: userIds } },
+            { _id: { $in: possibleObjectIds } },
+          ],
+        }).project({
+          id: 1,
+          email: 1,
+        }).toArray()
+      : [];
+
+    const emailMap = new Map();
+
+    for (const user of customerUsers) {
+      if (user.id) {
+        emailMap.set(String(user.id), user.email || "");
+      }
+
+      if (user._id) {
+        emailMap.set(String(user._id), user.email || "");
+      }
+    }
+
+    const orders = filteredOrders.map((order) => ({
+      ...order,
+      email: emailMap.get(String(order.userId)) || "",
+      itemCount: Array.isArray(order.items)
+        ? order.items.reduce(
+            (total, item) => total + Number(item.quantity || 0),
+            0
+          )
+        : 0,
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Orders retrieved successfully",
+      data: {
+        orders,
+        summary: {
+          total: totalOrders,
+          pending: pendingCount,
+          processing: processingCount,
+          completed: deliveredCount,
+          cancelled: cancelledCount,
+          paid: paidCount,
+        },
+        pagination: {
+          currentPage: page,
+          limit,
+          totalOrders: totalCount,
+          totalPages: Math.ceil(totalCount / limit),
+          hasNextPage: page * limit < totalCount,
+          hasPreviousPage: page > 1,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Admin Orders Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve orders",
+    });
+  }
+});
+
+// ============================================
+// GET /api/admin/orders/:id
+// Get Single Order Details
+// ============================================
+
+router.get(
+  "/orders/:id",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid order ID",
+        });
+      }
+
+      const db = getDB();
+
+      const order = await db.collection("orders").findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!order) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found",
+        });
+      }
+
+      const user = await db.collection("users").findOne({
+        $or: [
+          { id: String(order.userId) },
+          ...(ObjectId.isValid(String(order.userId))
+            ? [{ _id: new ObjectId(String(order.userId)) }]
+            : []),
+        ],
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Order details retrieved successfully",
+        data: {
+          order: {
+            ...order,
+            email: user?.email || "",
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Order Details Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve order details",
+      });
+    }
+  }
+);
+
+// ============================================
+// GET /api/admin/stores
+// ============================================
+
+router.get("/stores", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const stores = await getDB()
       .collection("stores")
       .find({})
       .sort({ createdAt: -1 })
       .toArray();
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       data: { stores },
     });
   } catch (error) {
     console.error("Admin list stores error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Failed to load stores",
     });
   }
 });
 
+// ============================================
 // PATCH /api/admin/stores/:id/status
+// ============================================
+
 router.patch(
   "/stores/:id/status",
   requireAuth,
@@ -267,7 +492,12 @@ router.patch(
         });
       }
 
-      const allowed = ["active", "pending", "rejected", "suspended"];
+      const allowed = [
+        "active",
+        "pending",
+        "rejected",
+        "suspended",
+      ];
 
       if (!allowed.includes(status)) {
         return res.status(400).json({
