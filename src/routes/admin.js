@@ -979,4 +979,759 @@ router.get(
   }
 );
 
+// ============================================
+// GET /api/admin/products
+// Admin Product Management
+// Get All Products with Search, Filter & Pagination
+// ============================================
+
+router.get(
+  "/products",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const productsCollection = db.collection("products");
+      const categoriesCollection = db.collection("categories");
+
+      const page = Math.max(
+        1,
+        Number.parseInt(req.query.page) || 1
+      );
+
+      const limit = Math.min(
+        50,
+        Math.max(1, Number.parseInt(req.query.limit) || 10)
+      );
+
+      const skip = (page - 1) * limit;
+
+      const search = String(req.query.search || "").trim();
+      const category = String(req.query.category || "all");
+      const status = String(req.query.status || "all").toLowerCase();
+
+      const filter = {};
+
+      // Search
+      if (search) {
+        const escapedSearch = search.replace(
+          /[.*+?^${}()|[\]\\]/g,
+          "\\$&"
+        );
+
+        const regex = new RegExp(escapedSearch, "i");
+
+        filter.$or = [
+          { name: regex },
+          { storeName: regex },
+          { categoryName: regex },
+        ];
+      }
+
+      // Category Filter
+      if (category !== "all") {
+        if (ObjectId.isValid(category)) {
+          filter.categoryId = new ObjectId(category);
+        } else {
+          filter.categoryName = category;
+        }
+      }
+
+      // Stock Status Filter
+      if (status === "active") {
+        filter.stock = { $gt: 10 };
+      } else if (status === "low_stock") {
+        filter.stock = {
+          $gt: 0,
+          $lte: 10,
+        };
+      } else if (status === "out_of_stock") {
+        filter.stock = { $lte: 0 };
+      } else if (status !== "all") {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product status",
+        });
+      }
+
+      // Summary Statistics
+      const [
+        totalProducts,
+        activeProducts,
+        lowStockProducts,
+        outOfStockProducts,
+        filteredCount,
+        products,
+        categories,
+      ] = await Promise.all([
+        productsCollection.countDocuments({}),
+
+        productsCollection.countDocuments({
+          stock: { $gt: 10 },
+        }),
+
+        productsCollection.countDocuments({
+          stock: {
+            $gt: 0,
+            $lte: 10,
+          },
+        }),
+
+        productsCollection.countDocuments({
+          stock: { $lte: 0 },
+        }),
+
+        productsCollection.countDocuments(filter),
+
+        productsCollection
+          .find(filter)
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        categoriesCollection
+          .find({})
+          .sort({ name: 1 })
+          .toArray(),
+      ]);
+
+      // Category Lookup
+      const categoryMap = new Map(
+        categories.map((item) => [
+          item._id.toString(),
+          item.name || "Uncategorized",
+        ])
+      );
+
+      // Format Products
+      const formattedProducts = products.map((product) => {
+        const stock = Number(product.stock || 0);
+
+        let productStatus = "Active";
+
+        if (stock <= 0) {
+          productStatus = "Out of Stock";
+        } else if (stock <= 10) {
+          productStatus = "Low Stock";
+        }
+
+        return {
+          id: product._id.toString(),
+          name: product.name || "Unnamed Product",
+          category:
+            product.categoryName ||
+            categoryMap.get(String(product.categoryId || "")) ||
+            "Uncategorized",
+          categoryId: product.categoryId || null,
+          price: Number(product.price || 0),
+          discountPrice: product.discountPrice ?? null,
+          stock,
+          unit: product.unit || "",
+          image:
+            product.image ||
+            product.imageUrl ||
+            product.images?.[0] ||
+            "",
+          store: product.storeName || "Unknown Store",
+          storeId: product.storeId || null,
+          managerId: product.managerId || "",
+          status: productStatus,
+          createdAt: product.createdAt || null,
+          updatedAt: product.updatedAt || null,
+        };
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Products retrieved successfully",
+
+        data: {
+          summary: {
+            totalProducts,
+            activeProducts,
+            lowStockProducts,
+            outOfStockProducts,
+          },
+
+          products: formattedProducts,
+
+          categories: categories.map((item) => ({
+            id: item._id.toString(),
+            name: item.name || "Uncategorized",
+          })),
+
+          pagination: {
+            currentPage: page,
+            limit,
+            totalProducts: filteredCount,
+            totalPages: Math.ceil(filteredCount / limit),
+            hasNextPage: page * limit < filteredCount,
+            hasPreviousPage: page > 1,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Products Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve products",
+      });
+    }
+  }
+);
+
+
+// ============================================
+// GET /api/admin/products/:id
+// Admin Product Details
+// Get Single Product Details
+// ============================================
+
+router.get(
+  "/products/:id",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID",
+        });
+      }
+
+      const product = await db.collection("products").findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!product) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found",
+        });
+      }
+
+      const category = product.categoryId
+        ? await db.collection("categories").findOne({
+            _id: new ObjectId(product.categoryId),
+          })
+        : null;
+
+      const stock = Number(product.stock || 0);
+
+      let status = "Active";
+
+      if (stock <= 0) {
+        status = "Out of Stock";
+      } else if (stock <= 10) {
+        status = "Low Stock";
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Product details retrieved successfully",
+        data: {
+          product: {
+            id: product._id.toString(),
+            name: product.name || "",
+            description: product.description || "",
+            categoryId: product.categoryId?.toString() || "",
+            category: product.categoryName || category?.name || "Uncategorized",
+            price: Number(product.price || 0),
+            discountPrice: product.discountPrice ?? null,
+            stock,
+            unit: product.unit || "",
+            image:
+              product.image ||
+              product.imageUrl ||
+              product.images?.[0] ||
+              "",
+            store: product.storeName || "Unknown Store",
+            storeId: product.storeId?.toString() || "",
+            managerId: product.managerId || "",
+            status,
+            createdAt: product.createdAt || null,
+            updatedAt: product.updatedAt || null,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Product Details Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve product details",
+      });
+    }
+  }
+);
+
+// ============================================
+// PUT /api/admin/products/:id
+// Admin Product Management
+// Update Any Product
+// ============================================
+
+router.put(
+  "/products/:id",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const { id } = req.params;
+
+      const {
+        name,
+        description,
+        categoryId,
+        price,
+        discountPrice,
+        stock,
+        unit,
+        imageUrl,
+      } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID",
+        });
+      }
+
+      if (
+        !name?.trim() ||
+        !description?.trim() ||
+        !categoryId ||
+        price === undefined ||
+        stock === undefined ||
+        !unit?.trim()
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide all required product fields",
+        });
+      }
+
+      if (!ObjectId.isValid(categoryId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid category ID",
+        });
+      }
+
+      const numericPrice = Number(price);
+      const numericStock = Number(stock);
+      const numericDiscountPrice =
+        discountPrice === "" ||
+        discountPrice === null ||
+        discountPrice === undefined
+          ? null
+          : Number(discountPrice);
+
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Price must be greater than zero",
+        });
+      }
+
+      if (
+        !Number.isInteger(numericStock) ||
+        numericStock < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Stock must be a non-negative integer",
+        });
+      }
+
+      if (
+        numericDiscountPrice !== null &&
+        (!Number.isFinite(numericDiscountPrice) ||
+          numericDiscountPrice <= 0 ||
+          numericDiscountPrice >= numericPrice)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Discount price must be less than regular price",
+        });
+      }
+
+      if (
+        imageUrl &&
+        !/^https?:\/\/.+/i.test(imageUrl.trim())
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid product image URL",
+        });
+      }
+
+      const productsCollection = db.collection("products");
+      const categoriesCollection = db.collection("categories");
+
+      const existingProduct = await productsCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!existingProduct) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found",
+        });
+      }
+
+      const category = await categoriesCollection.findOne({
+        _id: new ObjectId(categoryId),
+      });
+
+      if (!category) {
+        return res.status(404).json({
+          success: false,
+          message: "Category not found",
+        });
+      }
+
+      const updatedAt = new Date();
+      const cleanImageUrl = imageUrl?.trim() || "";
+
+      const updateData = {
+        name: name.trim(),
+        description: description.trim(),
+        categoryId: new ObjectId(categoryId),
+        categoryName: category.name,
+        price: numericPrice,
+        discountPrice: numericDiscountPrice,
+        stock: numericStock,
+        unit: unit.trim(),
+        status: numericStock > 0 ? "available" : "out_of_stock",
+        updatedAt,
+      };
+
+      if (cleanImageUrl) {
+        updateData.imageUrl = cleanImageUrl;
+        updateData.image = cleanImageUrl;
+        updateData.images = [cleanImageUrl];
+      }
+
+      const result = await productsCollection.updateOne(
+        { _id: new ObjectId(id) },
+        { $set: updateData }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found",
+        });
+      }
+
+      const updatedProduct = await productsCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Product updated successfully",
+        data: {
+          product: {
+            id: updatedProduct._id.toString(),
+            name: updatedProduct.name,
+            category: updatedProduct.categoryName,
+            price: updatedProduct.price,
+            discountPrice: updatedProduct.discountPrice,
+            stock: updatedProduct.stock,
+            unit: updatedProduct.unit,
+            image:
+              updatedProduct.image ||
+              updatedProduct.imageUrl ||
+              "",
+            store: updatedProduct.storeName || "Unknown Store",
+            status:
+              updatedProduct.stock <= 0
+                ? "Out of Stock"
+                : updatedProduct.stock <= 10
+                  ? "Low Stock"
+                  : "Active",
+            updatedAt: updatedProduct.updatedAt,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Update Product Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update product",
+      });
+    }
+  }
+);
+
+// ============================================
+// DELETE /api/admin/products/:id
+// Admin Product Management
+// Delete Any Product
+// ============================================
+
+router.delete(
+  "/products/:id",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product ID",
+        });
+      }
+
+      const productsCollection = db.collection("products");
+
+      const product = await productsCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!product) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found",
+        });
+      }
+
+      await productsCollection.deleteOne({
+        _id: new ObjectId(id),
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Product deleted successfully",
+        data: {
+          deletedProduct: {
+            id: product._id.toString(),
+            name: product.name,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Delete Product Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to delete product",
+      });
+    }
+  }
+);
+
+// ============================================
+// POST /api/admin/products
+// Admin Product Management
+// Create New Product
+// ============================================
+
+router.post(
+  "/products",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const {
+        name,
+        description,
+        categoryId,
+        storeId,
+        price,
+        discountPrice,
+        stock,
+        unit,
+        imageUrl,
+      } = req.body;
+
+      // Required Fields
+      if (
+        !name?.trim() ||
+        !description?.trim() ||
+        !categoryId ||
+        !storeId ||
+        price === undefined ||
+        stock === undefined ||
+        !unit?.trim()
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide all required product fields",
+        });
+      }
+
+      // Validate IDs
+      if (
+        !ObjectId.isValid(categoryId) ||
+        !ObjectId.isValid(storeId)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid category or store ID",
+        });
+      }
+
+      // Validate Price
+      const numericPrice = Number(price);
+      const numericStock = Number(stock);
+
+      const numericDiscountPrice =
+        discountPrice === "" ||
+        discountPrice === null ||
+        discountPrice === undefined
+          ? null
+          : Number(discountPrice);
+
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Price must be greater than zero",
+        });
+      }
+
+      if (
+        !Number.isInteger(numericStock) ||
+        numericStock < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Stock must be a non-negative integer",
+        });
+      }
+
+      if (
+        numericDiscountPrice !== null &&
+        (!Number.isFinite(numericDiscountPrice) ||
+          numericDiscountPrice <= 0 ||
+          numericDiscountPrice >= numericPrice)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Discount price must be less than regular price",
+        });
+      }
+
+      if (
+        imageUrl &&
+        !/^https?:\/\/.+/i.test(imageUrl.trim())
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid product image URL",
+        });
+      }
+
+      // Find Category and Store
+      const [category, store] = await Promise.all([
+        db.collection("categories").findOne({
+          _id: new ObjectId(categoryId),
+        }),
+
+        db.collection("stores").findOne({
+          _id: new ObjectId(storeId),
+        }),
+      ]);
+
+      if (!category) {
+        return res.status(404).json({
+          success: false,
+          message: "Category not found",
+        });
+      }
+
+      if (!store) {
+        return res.status(404).json({
+          success: false,
+          message: "Store not found",
+        });
+      }
+
+      // Prepare Product
+      const now = new Date();
+      const cleanImageUrl = imageUrl?.trim() || "";
+
+      const newProduct = {
+        name: name.trim(),
+        description: description.trim(),
+
+        categoryId: new ObjectId(categoryId),
+        categoryName: category.name,
+
+        price: numericPrice,
+        discountPrice: numericDiscountPrice,
+
+        unit: unit.trim(),
+        stock: numericStock,
+
+        imageUrl: cleanImageUrl,
+        image: cleanImageUrl,
+        images: cleanImageUrl ? [cleanImageUrl] : [],
+
+        status: numericStock > 0 ? "available" : "out_of_stock",
+
+        storeId: store._id.toString(),
+        storeName: store.name || "Unknown Store",
+        managerId: store.managerId || "",
+
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      // Insert Product
+      const result = await db.collection("products").insertOne(
+        newProduct
+      );
+
+      return res.status(201).json({
+        success: true,
+        message: "Product created successfully",
+        data: {
+          product: {
+            id: result.insertedId.toString(),
+            name: newProduct.name,
+            category: newProduct.categoryName,
+            price: newProduct.price,
+            discountPrice: newProduct.discountPrice,
+            stock: newProduct.stock,
+            unit: newProduct.unit,
+            image: newProduct.image,
+            store: newProduct.storeName,
+            status:
+              numericStock <= 0
+                ? "Out of Stock"
+                : numericStock <= 10
+                  ? "Low Stock"
+                  : "Active",
+            createdAt: now,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Create Product Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to create product",
+      });
+    }
+  }
+);
 export { router as adminRouter };
