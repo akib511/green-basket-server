@@ -446,6 +446,246 @@ router.get(
   }
 );
 
+
+// ============================================
+// GET /api/admin/deliveries
+// Admin Delivery Management
+// ============================================
+
+router.get(
+  "/deliveries",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const ordersCollection = db.collection("orders");
+
+      const page = Math.max(
+        1,
+        Number.parseInt(req.query.page) || 1
+      );
+
+      const limit = Math.min(
+        50,
+        Math.max(1, Number.parseInt(req.query.limit) || 10)
+      );
+
+      const skip = (page - 1) * limit;
+
+      const search = String(req.query.search || "").trim();
+      const status = String(req.query.status || "all").toLowerCase();
+
+      // Delivery status mapping:
+      // pending -> pending
+      // confirmed / processing -> processing
+      // shipped -> on_the_way
+      // delivered -> delivered
+      // cancelled -> cancelled
+
+      const deliveryStatusMap = {
+        pending: ["pending"],
+        processing: ["confirmed", "processing"],
+        on_the_way: ["shipped"],
+        delivered: ["delivered"],
+        cancelled: ["cancelled"],
+      };
+
+      const filter = {};
+
+      if (status !== "all") {
+        const allowedStatuses = deliveryStatusMap[status];
+
+        if (!allowedStatuses) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid delivery status",
+          });
+        }
+
+        filter.orderStatus = {
+          $in: allowedStatuses,
+        };
+      }
+
+      if (search) {
+        const escapedSearch = search.replace(
+          /[.*+?^${}()|[\]\\]/g,
+          "\\$&"
+        );
+
+        const regex = new RegExp(escapedSearch, "i");
+
+        filter.$and = [
+          ...(filter.$and || []),
+          {
+            $or: [
+              { orderNumber: regex },
+              { customerName: regex },
+              { customerPhone: regex },
+              { "deliveryInfo.name": regex },
+              { "deliveryInfo.phone": regex },
+              { "deliveryInfo.address": regex },
+              { "deliveryInfo.city": regex },
+              { "deliveryInfo.area": regex },
+            ],
+          },
+        ];
+      }
+
+      const [
+        totalDeliveries,
+        pendingCount,
+        processingCount,
+        onTheWayCount,
+        deliveredCount,
+        cancelledCount,
+        filteredCount,
+        deliveryOrders,
+      ] = await Promise.all([
+        ordersCollection.countDocuments({}),
+
+        ordersCollection.countDocuments({
+          orderStatus: "pending",
+        }),
+
+        ordersCollection.countDocuments({
+          orderStatus: {
+            $in: ["confirmed", "processing"],
+          },
+        }),
+
+        ordersCollection.countDocuments({
+          orderStatus: "shipped",
+        }),
+
+        ordersCollection.countDocuments({
+          orderStatus: "delivered",
+        }),
+
+        ordersCollection.countDocuments({
+          orderStatus: "cancelled",
+        }),
+
+        ordersCollection.countDocuments(filter),
+
+        ordersCollection
+          .find(filter)
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .project({
+            orderNumber: 1,
+            customerName: 1,
+            customerPhone: 1,
+            deliveryInfo: 1,
+            orderStatus: 1,
+            totalAmount: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          })
+          .toArray(),
+      ]);
+
+      const successRate =
+        totalDeliveries > 0
+          ? Number(
+              ((deliveredCount / totalDeliveries) * 100).toFixed(1)
+            )
+          : 0;
+
+      const deliveryOrdersFormatted = deliveryOrders.map((order) => {
+        let deliveryStatus = "Pending";
+
+        if (
+          ["confirmed", "processing"].includes(order.orderStatus)
+        ) {
+          deliveryStatus = "Processing";
+        } else if (order.orderStatus === "shipped") {
+          deliveryStatus = "On the Way";
+        } else if (order.orderStatus === "delivered") {
+          deliveryStatus = "Delivered";
+        } else if (order.orderStatus === "cancelled") {
+          deliveryStatus = "Cancelled";
+        }
+
+        const deliveryInfo = order.deliveryInfo || {};
+
+        const address = [
+          deliveryInfo.address,
+          deliveryInfo.area,
+          deliveryInfo.city,
+        ]
+          .filter(Boolean)
+          .join(", ");
+
+        return {
+          _id: order._id,
+          deliveryId: order.orderNumber,
+          orderId: order.orderNumber,
+          customer: order.customerName || deliveryInfo.name || "Unknown",
+          customerPhone:
+            order.customerPhone || deliveryInfo.phone || "",
+          address: address || "Address not available",
+          rider: "Not Assigned",
+          riderPhone: "",
+          date: order.createdAt,
+          status: deliveryStatus,
+          orderStatus: order.orderStatus,
+          totalAmount: order.totalAmount || 0,
+          createdAt: order.createdAt,
+          updatedAt: order.updatedAt,
+        };
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Delivery information retrieved successfully",
+        data: {
+          deliveries: deliveryOrdersFormatted,
+
+          summary: {
+            total: totalDeliveries,
+            pending: pendingCount,
+            processing: processingCount,
+            onTheWay: onTheWayCount,
+            delivered: deliveredCount,
+            cancelled: cancelledCount,
+            successRate,
+            remaining:
+              totalDeliveries - deliveredCount - cancelledCount,
+          },
+
+          performance: {
+            delivered: deliveredCount,
+            pending: pendingCount,
+            processing: processingCount,
+            onTheWay: onTheWayCount,
+            cancelled: cancelledCount,
+            successRate,
+          },
+
+          pagination: {
+            currentPage: page,
+            limit,
+            totalDeliveries: filteredCount,
+            totalPages: Math.ceil(filteredCount / limit),
+            hasNextPage: page * limit < filteredCount,
+            hasPreviousPage: page > 1,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Deliveries Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve delivery information",
+      });
+    }
+  }
+);
+
 // ============================================
 // GET /api/admin/stores
 // ============================================
