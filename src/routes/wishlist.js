@@ -10,10 +10,10 @@ router.use(requireAuth);
 const getUserId = (req) => req.user.id || req.user._id?.toString();
 
 const checkCustomerRole = (req, res) => {
-  if (!["customer", "manager"].includes(req.user.role)) {
+  if (req.user.role !== "customer") {
     res.status(403).json({
       success: false,
-      message: "You are not allowed to access wishlist.",
+      message: "Managers cannot use wishlist/favorites.",
     });
 
     return false;

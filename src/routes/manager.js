@@ -507,25 +507,54 @@ router.put("/store", ...managerMiddleware, async (req, res) => {
   }
 });
 // GET /api/manager/products
+// Managers can only see products posted from their own store.
 router.get("/products", ...approvedStoreMiddleware, async (req, res) => {
   try {
     const db = getDB();
 
-    const products = await db
-      .collection("products")
-      .find({
-        storeId: req.store.id,
-        managerId: req.user.id,
-      })
-      .sort({ createdAt: -1 })
-      .toArray();
+    const [products, categories] = await Promise.all([
+      db
+        .collection("products")
+        .find({
+          managerId: req.user.id,
+          $or: [
+            { storeId: req.store.id },
+            { storeId: req.store.id.toString() },
+          ],
+        })
+        .sort({ createdAt: -1 })
+        .toArray(),
+      db.collection("categories").find({}).toArray(),
+    ]);
+
+    const categoryNames = new Map(
+      categories.map((category) => [
+        category._id.toString(),
+        category.name || "Uncategorized",
+      ])
+    );
+
+    const shapedProducts = products.map((product) => ({
+      ...product,
+      name: product.name || "Grocery Product",
+      categoryName:
+        product.categoryName ||
+        categoryNames.get(String(product.categoryId || "")) ||
+        "Uncategorized",
+      storeName: product.storeName || req.store.name,
+      image: product.image || product.images?.[0] || "",
+      unit: product.unit || "",
+      status:
+        product.status ||
+        (Number(product.stock) > 0 ? "available" : "out_of_stock"),
+    }));
 
     res.status(200).json({
       success: true,
       message: "Products retrieved successfully",
       data: {
-        products,
-        totalProducts: products.length,
+        products: shapedProducts,
+        totalProducts: shapedProducts.length,
       },
     });
   } catch (error) {

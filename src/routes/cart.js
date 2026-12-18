@@ -5,13 +5,13 @@ import { requireAuth } from "../middleware/auth.js";
 
 const router = express.Router();
 
-const allowedRoles = ["customer", "manager"];
+const allowedRoles = ["customer"]; // managers cannot buy/add-to-cart
 
 function checkRole(req, res) {
   if (!allowedRoles.includes(req.user?.role)) {
     res.status(403).json({
       success: false,
-      message: "Only customers and managers can use the cart",
+      message: "Managers cannot use cart or purchase products.",
     });
 
     return false;

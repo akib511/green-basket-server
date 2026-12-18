@@ -32,7 +32,13 @@ const parseOrderIds = (value) => {
   return orderIds.filter((id) => ObjectId.isValid(id)).map((id) => new ObjectId(id));
 };
 
-const markOrdersPaidAndClearCart = async ({ db, userId, orderIds, session }) => {
+const markOrdersPaidAndClearCart = async ({
+  db,
+  userId,
+  orderIds,
+  session,
+  clearCart = true,
+}) => {
   const orderCollection = db.collection("orders");
   const cartCollection = db.collection("carts");
 
@@ -84,7 +90,8 @@ const markOrdersPaidAndClearCart = async ({ db, userId, orderIds, session }) => 
   ];
 
   let cartUpdated = 0;
-  if (purchasedProductIds.length > 0) {
+  // Buy Now must not touch the cart; only full cart checkout clears it.
+  if (clearCart && purchasedProductIds.length > 0) {
     const cartResult = await cartCollection.updateOne(
       { userId },
       {
@@ -108,14 +115,14 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
   const createdOrderIds = [];
 
   try {
-    if (!["customer", "manager"].includes(req.user?.role)) {
+    if (req.user?.role !== "customer") {
       return res.status(403).json({
         success: false,
-        message: "You are not allowed to make purchases",
+        message: "Managers cannot purchase products.",
       });
     }
 
-    const { deliveryInfo } = req.body;
+    const { deliveryInfo, items: requestedItems } = req.body;
 
     if (
       !deliveryInfo ||
@@ -135,24 +142,45 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     const productCollection = db.collection("products");
     const orderCollection = db.collection("orders");
 
-    const cart = await cartCollection.findOne({
-      userId: req.user.id,
-    });
-
-    if (!cart?.items?.length) {
-      return res.status(400).json({
-        success: false,
-        message: "Your cart is empty",
+    // Checkout source: explicit items (Buy Now / selected) OR full cart.
+    let checkoutItems = [];
+    if (Array.isArray(requestedItems) && requestedItems.length > 0) {
+      checkoutItems = requestedItems.map((it) => ({
+        productId: String(it?.productId || ""),
+        quantity: Number(it?.quantity || 0),
+      }));
+    } else {
+      const cart = await cartCollection.findOne({
+        userId: req.user.id,
       });
+
+      if (!cart?.items?.length) {
+        return res.status(400).json({
+          success: false,
+          message: "Your cart is empty",
+        });
+      }
+      checkoutItems = cart.items.map((item) => ({
+        productId: String(item.productId),
+        quantity: Number(item.quantity),
+        productName: item.productName,
+      }));
     }
 
-    const productIds = cart.items.map((item) => {
-      if (!ObjectId.isValid(item.productId)) {
-        throw new Error("Invalid product found in cart");
-      }
+    if (!checkoutItems.length) {
+      return res.status(400).json({ success: false, message: "No items selected for checkout" });
+    }
 
-      return new ObjectId(item.productId);
-    });
+    for (const item of checkoutItems) {
+      if (!ObjectId.isValid(item.productId)) {
+        return res.status(400).json({ success: false, message: "Invalid product in checkout" });
+      }
+      if (!Number.isInteger(item.quantity) || item.quantity < 1) {
+        return res.status(400).json({ success: false, message: "Quantity must be a positive integer" });
+      }
+    }
+
+    const productIds = checkoutItems.map((item) => new ObjectId(item.productId));
 
     const products = await productCollection
       .find({
@@ -170,7 +198,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     const groupedOrders = new Map();
     const lineItems = [];
 
-    for (const cartItem of cart.items) {
+    for (const cartItem of checkoutItems) {
       const product = productMap.get(cartItem.productId);
 
       if (
@@ -180,7 +208,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
         cartItem.quantity < 1
       ) {
         throw new Error(
-          `${cartItem.productName || "A product"} is unavailable`
+          `${cartItem.productName || product?.name || "A product"} is unavailable`
         );
       }
 
@@ -253,7 +281,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     }
 
     // Reserve stock
-    for (const cartItem of cart.items) {
+    for (const cartItem of checkoutItems) {
       const productId = new ObjectId(cartItem.productId);
 
       const result = await productCollection.updateOne(
@@ -274,7 +302,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
 
       if (result.modifiedCount !== 1) {
         throw new Error(
-          `${cartItem.productName} is no longer available`
+          `${cartItem.productName || "A product"} is no longer available`
         );
       }
 
@@ -341,6 +369,14 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     const clientUrl =
       process.env.CLIENT_URL || "http://localhost:3000";
 
+    // Preserve single-item checkout context on cancel.
+    const singleItem = Array.isArray(requestedItems) && requestedItems.length === 1 ? requestedItems[0] : null;
+    const cancelParams = new URLSearchParams({ payment: "cancelled" });
+    if (singleItem?.productId) {
+      cancelParams.set("productId", String(singleItem.productId));
+      cancelParams.set("qty", String(singleItem.quantity || 1));
+    }
+
     const session = await stripe.checkout.sessions.create({
       mode: "payment",
 
@@ -353,6 +389,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
       metadata: {
         userId: req.user.id,
         orderIds: JSON.stringify(orderIds),
+        checkoutType: singleItem ? "single" : "cart",
       },
 
       payment_intent_data: {
@@ -366,7 +403,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
         `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
 
       cancel_url:
-        `${clientUrl}/checkout?payment=cancelled`,
+        `${clientUrl}/checkout?${cancelParams.toString()}`,
     });
 
     await orderCollection.updateMany(
@@ -480,6 +517,7 @@ router.post("/confirm", requireAuth, async (req, res) => {
       userId: req.user.id,
       orderIds,
       session,
+      clearCart: session.metadata?.checkoutType !== "single",
     });
 
     return res.status(200).json({
@@ -554,6 +592,7 @@ export const handleStripeWebhook = async (req, res) => {
         userId,
         orderIds,
         session,
+        clearCart: session.metadata?.checkoutType !== "single",
       });
 
       console.log("Orders marked as paid:", updated);
