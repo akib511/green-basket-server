@@ -13,7 +13,7 @@ const checkCustomerRole = (req, res) => {
   if (req.user.role !== "customer") {
     res.status(403).json({
       success: false,
-      message: "Managers cannot use wishlist/favorites.",
+      message: "Only customers can use wishlist/favorites.",
     });
 
     return false;

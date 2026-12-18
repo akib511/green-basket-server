@@ -118,7 +118,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     if (req.user?.role !== "customer") {
       return res.status(403).json({
         success: false,
-        message: "Managers cannot purchase products.",
+        message: "Only customers can purchase products.",
       });
     }
 
