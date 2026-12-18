@@ -797,4 +797,186 @@ router.patch(
   }
 );
 
+// ============================================
+// GET /api/admin/customers
+// Admin Customer Management
+// ============================================
+
+router.get(
+  "/customers",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const usersCollection = db.collection("users");
+      const ordersCollection = db.collection("orders");
+
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.min(
+        50,
+        Math.max(1, Number(req.query.limit) || 10)
+      );
+
+      const skip = (page - 1) * limit;
+
+      const search = String(req.query.search || "").trim();
+
+      const filter = {
+        role: "customer",
+      };
+
+      if (search) {
+        const regex = new RegExp(
+          search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+          "i"
+        );
+
+        filter.$or = [
+          { name: regex },
+          { email: regex },
+        ];
+      }
+
+      const totalCustomers = await usersCollection.countDocuments({
+        role: "customer",
+      });
+
+      const newCustomers = await usersCollection.countDocuments({
+        role: "customer",
+        createdAt: {
+          $gte: new Date(
+            new Date().getFullYear(),
+            new Date().getMonth(),
+            1
+          ),
+        },
+      });
+
+      const customersWithOrders = await ordersCollection.distinct(
+        "userId",
+        {
+          userId: { $ne: null },
+        }
+      );
+
+      const customersWithOrdersCount =
+        await usersCollection.countDocuments({
+          role: "customer",
+          id: { $in: customersWithOrders },
+        });
+
+      const customersWithoutOrders =
+        Math.max(0, totalCustomers - customersWithOrdersCount);
+
+      const filteredCount = await usersCollection.countDocuments(filter);
+
+      const users = await usersCollection
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray();
+
+      const customerIds = users.map(
+        (user) => user.id || user._id.toString()
+      );
+
+      const orderStats = await ordersCollection
+        .aggregate([
+          {
+            $match: {
+              userId: { $in: customerIds },
+            },
+          },
+          {
+            $group: {
+              _id: "$userId",
+              totalOrders: { $sum: 1 },
+              totalSpent: {
+                $sum: {
+                  $cond: [
+                    { $eq: ["$paymentStatus", "paid"] },
+                    { $ifNull: ["$totalAmount", 0] },
+                    0,
+                  ],
+                },
+              },
+              latestDelivery: {
+                $last: "$deliveryInfo",
+              },
+            },
+          },
+        ])
+        .toArray();
+
+      const orderStatsMap = new Map(
+        orderStats.map((item) => [
+          item._id,
+          item,
+        ])
+      );
+
+      const customers = users.map((user) => {
+        const userId = user.id || user._id.toString();
+
+        const stats = orderStatsMap.get(userId);
+
+        const delivery = stats?.latestDelivery || {};
+
+        const location = [
+          delivery.area,
+          delivery.city,
+        ]
+          .filter(Boolean)
+          .join(", ");
+
+        return {
+          id: userId,
+          name: user.name || "Unknown",
+          email: user.email || "",
+          phone: delivery.phone || "",
+          image: user.image || user.photoURL || "",
+          location: location || delivery.address || "Not available",
+          orders: stats?.totalOrders || 0,
+          spent: stats?.totalSpent || 0,
+          joined: user.createdAt || null,
+          status: stats?.totalOrders ? "With Orders" : "No Orders",
+        };
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Customers retrieved successfully",
+
+        summary: {
+          totalCustomers,
+          customersWithOrders: customersWithOrdersCount,
+          customersWithoutOrders,
+          newCustomers,
+        },
+
+        customers,
+
+        pagination: {
+          currentPage: page,
+          limit,
+          totalCustomers: filteredCount,
+          totalPages: Math.ceil(filteredCount / limit),
+          hasNextPage: page * limit < filteredCount,
+          hasPreviousPage: page > 1,
+        },
+      });
+    } catch (error) {
+      console.error("Admin Customers Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve customers",
+      });
+    }
+  }
+);
+
 export { router as adminRouter };
