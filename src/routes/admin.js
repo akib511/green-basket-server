@@ -2500,4 +2500,269 @@ router.get("/analytics", requireAuth, requireAdmin, async (req, res) => {
 });
 
 
+
+// ============================================
+// GET /api/admin/settings
+// Get Admin Settings
+// ============================================
+
+router.get(
+  "/settings",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const settings = await db.collection("settings").findOne({
+        type: "general",
+      });
+
+      const defaultSettings = {
+        siteName: "GreenBasket",
+        tagline: "Fresh Groceries, Delivered to Your Door",
+        description:
+          "Your trusted online grocery marketplace for fresh and quality products.",
+        supportEmail: "support@greenbasket.com",
+        supportPhone: "+880 1700-000000",
+        currency: "BDT",
+        storeCommission: "5",
+        minimumOrder: "200",
+        defaultDeliveryCharge: "50",
+        freeDeliveryThreshold: "1000",
+        estimatedDelivery: "30-60",
+        maintenanceMode: false,
+        emailNotifications: true,
+        orderNotifications: true,
+        newCustomerRegistration: true,
+      };
+
+      return res.status(200).json({
+        success: true,
+        message: "Settings retrieved successfully",
+        data: {
+          settings: {
+            ...defaultSettings,
+            ...(settings?.values || {}),
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Admin Get Settings Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve settings",
+      });
+    }
+  }
+);
+
+// ============================================
+// PUT /api/admin/settings
+// Update Admin Settings
+// ============================================
+
+router.put(
+  "/settings",
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const body = req.body || {};
+
+      const allowedFields = [
+        "siteName",
+        "tagline",
+        "description",
+        "supportEmail",
+        "supportPhone",
+        "currency",
+        "storeCommission",
+        "minimumOrder",
+        "defaultDeliveryCharge",
+        "freeDeliveryThreshold",
+        "estimatedDelivery",
+        "maintenanceMode",
+        "emailNotifications",
+        "orderNotifications",
+        "newCustomerRegistration",
+      ];
+
+      const settings = {};
+
+      for (const field of allowedFields) {
+        if (body[field] !== undefined) {
+          settings[field] = body[field];
+        }
+      }
+
+      if (Object.keys(settings).length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "No settings provided for update",
+        });
+      }
+
+      // Validate text fields
+      const textFields = [
+        "siteName",
+        "tagline",
+        "description",
+        "supportEmail",
+        "supportPhone",
+      ];
+
+      for (const field of textFields) {
+        if (settings[field] !== undefined) {
+          if (
+            typeof settings[field] !== "string" ||
+            !settings[field].trim()
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: `${field} must be a valid text value`,
+            });
+          }
+
+          settings[field] = settings[field].trim();
+        }
+      }
+
+      // Validate Email
+      if (
+        settings.supportEmail &&
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(
+          settings.supportEmail
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid support email",
+        });
+      }
+
+      // Validate Currency
+      if (
+        settings.currency !== undefined &&
+        !["BDT", "USD", "EUR"].includes(settings.currency)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid currency",
+        });
+      }
+
+      // Validate Numeric Settings
+      const numericFields = [
+        "storeCommission",
+        "minimumOrder",
+        "defaultDeliveryCharge",
+        "freeDeliveryThreshold",
+      ];
+
+      for (const field of numericFields) {
+        if (settings[field] !== undefined) {
+          const value = Number(settings[field]);
+
+          if (!Number.isFinite(value) || value < 0) {
+            return res.status(400).json({
+              success: false,
+              message: `${field} must be a valid non-negative number`,
+            });
+          }
+
+          if (field === "storeCommission" && value > 100) {
+            return res.status(400).json({
+              success: false,
+              message: "Store commission cannot exceed 100%",
+            });
+          }
+
+          settings[field] = String(value);
+        }
+      }
+
+      // Validate Delivery Time
+      const allowedDeliveryTimes = [
+        "15-30",
+        "30-60",
+        "60-90",
+        "1-2",
+        "1-2-days",
+      ];
+
+      if (
+        settings.estimatedDelivery !== undefined &&
+        !allowedDeliveryTimes.includes(settings.estimatedDelivery)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid estimated delivery time",
+        });
+      }
+
+      // Validate Boolean Settings
+      const booleanFields = [
+        "maintenanceMode",
+        "emailNotifications",
+        "orderNotifications",
+        "newCustomerRegistration",
+      ];
+
+      for (const field of booleanFields) {
+        if (
+          settings[field] !== undefined &&
+          typeof settings[field] !== "boolean"
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: `${field} must be true or false`,
+          });
+        }
+      }
+
+      const now = new Date();
+
+      await db.collection("settings").updateOne(
+        { type: "general" },
+        {
+          $set: {
+            values: {
+              ...settings,
+            },
+            updatedAt: now,
+          },
+          $setOnInsert: {
+            type: "general",
+            createdAt: now,
+          },
+        },
+        { upsert: true }
+      );
+
+      const updatedSettings = await db.collection("settings").findOne({
+        type: "general",
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Settings updated successfully",
+        data: {
+          settings: updatedSettings.values,
+          updatedAt: updatedSettings.updatedAt,
+        },
+      });
+    } catch (error) {
+      console.error("Admin Update Settings Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update settings",
+      });
+    }
+  }
+);
 export { router as adminRouter };
