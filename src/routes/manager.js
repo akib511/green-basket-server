@@ -1,11 +1,11 @@
-﻿
-import express from "express";
+﻿import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import {
   requireAuth,
   requireManager,
   requireStoreOwnership,
+  requireApprovedStore,
 } from "../middleware/auth.js";
 
 const router = express.Router();
@@ -13,18 +13,39 @@ const router = express.Router();
 const managerMiddleware = [
   requireAuth,
   requireManager,
+];
+
+const storeMiddleware = [
+  ...managerMiddleware,
   requireStoreOwnership,
+];
+
+const approvedStoreMiddleware = [
+  ...storeMiddleware,
+  requireApprovedStore,
 ];
 
 // GET /api/manager/me
 router.get("/me", ...managerMiddleware, async (req, res) => {
   try {
+    const db = getDB();
+
+    const store = await db.collection("stores").findOne({
+      managerId: req.user.id,
+    });
+
     res.status(200).json({
       success: true,
       message: "Manager information retrieved successfully",
       data: {
         manager: req.manager,
-        store: req.store,
+        store: store
+          ? {
+              id: store._id,
+              name: store.name,
+              status: store.status,
+            }
+          : null,
       },
     });
   } catch (error) {
@@ -40,23 +61,31 @@ router.get("/me", ...managerMiddleware, async (req, res) => {
 // GET /api/manager/profile
 router.get("/profile", ...managerMiddleware, async (req, res) => {
   try {
+    const db = getDB();
+
+    const store = await db.collection("stores").findOne({
+      managerId: req.user.id,
+    });
+
     res.status(200).json({
       success: true,
       message: "Manager profile retrieved successfully",
       data: {
         manager: {
           id: req.manager.id,
-          name: req.manager.name || "",
-          email: req.manager.email || "",
-          phoneNumber: req.manager.phoneNumber || "",
-          photoURL: req.manager.photoURL || "",
-          role: req.manager.role || "manager",
+          name: req.manager.name,
+          email: req.manager.email,
+          phoneNumber: req.user.phoneNumber || "",
+          photoURL: req.manager.photoURL,
+          role: req.manager.role,
         },
-        store: {
-          id: req.store.id,
-          name: req.store.name || "",
-          status: req.store.status || "active",
-        },
+        store: store
+          ? {
+              id: store._id,
+              name: store.name || "",
+              status: store.status || "pending",
+            }
+          : null,
       },
     });
   } catch (error) {
@@ -121,13 +150,8 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
 
     const db = getDB();
 
-    // Find the authenticated manager by email.
-    const userFilter = {
-      email: req.user.email,
-    };
-
     const updateResult = await db.collection("users").updateOne(
-      userFilter,
+      { email: req.user.email },
       {
         $set: {
           name: cleanName,
@@ -154,19 +178,24 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
       role: req.user.role,
     };
 
-    // Update the current request manager information.
     req.manager = updatedManager;
+
+    const store = await db.collection("stores").findOne({
+      managerId: req.user.id,
+    });
 
     res.status(200).json({
       success: true,
       message: "Profile updated successfully",
       data: {
         manager: updatedManager,
-        store: {
-          id: req.store.id,
-          name: req.store.name,
-          status: req.store.status,
-        },
+        store: store
+          ? {
+              id: store._id,
+              name: store.name,
+              status: store.status,
+            }
+          : null,
       },
     });
   } catch (error) {
@@ -179,8 +208,205 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
   }
 });
 
+// GET /api/manager/store
+// Get the manager's store information.
+router.get("/store", ...managerMiddleware, async (req, res) => {
+  try {
+    const db = getDB();
+
+    const store = await db.collection("stores").findOne({
+      managerId: req.user.id,
+    });
+
+    res.status(200).json({
+      success: true,
+      message: store
+        ? "Store information retrieved successfully"
+        : "Store registration is required",
+      data: {
+        store: store
+          ? {
+              id: store._id,
+              name: store.name || "",
+              description: store.description || "",
+              logoURL: store.logoURL || "",
+              address: store.address || "",
+              contactNumber: store.contactNumber || "",
+              category: store.category || "",
+              status: store.status || "pending",
+              rejectionReason: store.rejectionReason || "",
+              createdAt: store.createdAt,
+              updatedAt: store.updatedAt,
+            }
+          : null,
+      },
+    });
+  } catch (error) {
+    console.error("GET Manager Store Error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve store information",
+    });
+  }
+});
+
+// POST /api/manager/store
+// Register a new store or submit an existing default store for approval.
+router.post("/store", ...managerMiddleware, async (req, res) => {
+  try {
+    const {
+      name,
+      description,
+      logoURL,
+      address,
+      contactNumber,
+      category,
+    } = req.body;
+
+    if (
+      typeof name !== "string" ||
+      typeof description !== "string" ||
+      typeof address !== "string" ||
+      typeof contactNumber !== "string" ||
+      typeof category !== "string"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide all required store information",
+      });
+    }
+
+    const cleanName = name.trim();
+    const cleanDescription = description.trim();
+    const cleanLogoURL =
+      typeof logoURL === "string" ? logoURL.trim() : "";
+    const cleanAddress = address.trim();
+    const cleanContactNumber = contactNumber.trim();
+    const cleanCategory = category.trim();
+
+    if (
+      cleanName.length < 2 ||
+      cleanName.length > 100 ||
+      cleanDescription.length < 10 ||
+      cleanDescription.length > 1000 ||
+      cleanAddress.length < 5 ||
+      cleanContactNumber.length < 7 ||
+      cleanContactNumber.length > 20 ||
+      !cleanCategory
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide valid store information",
+      });
+    }
+
+    if (!/^\+?[0-9\s-]{7,20}$/.test(cleanContactNumber)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide a valid contact number",
+      });
+    }
+
+    if (cleanLogoURL) {
+      try {
+        const imageURL = new URL(cleanLogoURL);
+
+        if (!["http:", "https:"].includes(imageURL.protocol)) {
+          throw new Error("Invalid URL");
+        }
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid HTTP or HTTPS logo URL",
+        });
+      }
+    }
+
+    const db = getDB();
+    const storesCollection = db.collection("stores");
+
+    const existingStore = await storesCollection.findOne({
+      managerId: req.user.id,
+    });
+
+    // An already approved store should not be re-registered
+    // through the initial onboarding endpoint.
+    if (existingStore?.status === "active" &&
+        existingStore?.registrationStatus === "approved") {
+      return res.status(409).json({
+        success: false,
+        message: "Your store is already approved",
+      });
+    }
+
+    const now = new Date();
+
+    const storeData = {
+      name: cleanName,
+      description: cleanDescription,
+      logoURL: cleanLogoURL,
+      address: cleanAddress,
+      contactNumber: cleanContactNumber,
+      category: cleanCategory,
+      managerId: req.user.id,
+      managerName: req.user.name || "",
+      managerEmail: req.user.email || "",
+      status: "pending",
+      registrationStatus: "pending",
+      rejectionReason: "",
+      updatedAt: now,
+    };
+
+    let store;
+
+    if (existingStore) {
+      await storesCollection.updateOne(
+        { _id: existingStore._id },
+        {
+          $set: storeData,
+          $setOnInsert: {
+            createdAt: now,
+          },
+        }
+      );
+
+      store = {
+        ...existingStore,
+        ...storeData,
+      };
+    } else {
+      const result = await storesCollection.insertOne({
+        ...storeData,
+        createdAt: now,
+      });
+
+      store = {
+        _id: result.insertedId,
+        ...storeData,
+        createdAt: now,
+      };
+    }
+
+    res.status(201).json({
+      success: true,
+      message: "Store registration submitted successfully. Waiting for admin approval.",
+      data: {
+        store,
+      },
+    });
+  } catch (error) {
+    console.error("Register Manager Store Error:", error.message);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to submit store registration",
+    });
+  }
+});
+
 // GET /api/manager/products
-router.get("/products", ...managerMiddleware, async (req, res) => {
+router.get("/products", ...approvedStoreMiddleware, async (req, res) => {
   try {
     const db = getDB();
 
@@ -212,7 +438,7 @@ router.get("/products", ...managerMiddleware, async (req, res) => {
 });
 
 // POST /api/manager/products
-router.post("/products", ...managerMiddleware, async (req, res) => {
+router.post("/products", ...approvedStoreMiddleware, async (req, res) => {
   try {
     const {
       name,
@@ -349,7 +575,7 @@ router.post("/products", ...managerMiddleware, async (req, res) => {
 });
 
 // PUT /api/manager/products/:id
-router.put("/products/:id", ...managerMiddleware, async (req, res) => {
+router.put("/products/:id", ...approvedStoreMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -397,7 +623,7 @@ router.put("/products/:id", ...managerMiddleware, async (req, res) => {
       const imageURLObject = new URL(imageUrl);
 
       if (!["http:", "https:"].includes(imageURLObject.protocol)) {
-        throw new Error("Invalid image URL");
+        throw new Error("Invalid URL");
       }
     } catch {
       return res.status(400).json({
@@ -509,7 +735,7 @@ router.put("/products/:id", ...managerMiddleware, async (req, res) => {
 });
 
 // DELETE /api/manager/products/:id
-router.delete("/products/:id", ...managerMiddleware, async (req, res) => {
+router.delete("/products/:id", ...approvedStoreMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
 

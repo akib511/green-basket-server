@@ -67,6 +67,7 @@ async function getAuth() {
   return authInstance;
 }
 
+// Verify authenticated user
 export async function requireAuth(req, res, next) {
   try {
     const auth = await getAuth();
@@ -98,6 +99,7 @@ export async function requireAuth(req, res, next) {
   }
 }
 
+// Verify manager role
 export function requireManager(req, res, next) {
   if (!req.user || req.user.role !== "manager") {
     return res.status(403).json({
@@ -106,9 +108,19 @@ export function requireManager(req, res, next) {
     });
   }
 
+  req.manager = {
+    id: req.user.id,
+    name: req.user.name || "",
+    email: req.user.email || "",
+    role: req.user.role,
+    photoURL: req.user.photoURL || "",
+  };
+
   next();
 }
 
+// Verify store ownership
+// This middleware never creates a store.
 export async function requireStoreOwnership(req, res, next) {
   try {
     if (!req.user || req.user.role !== "manager") {
@@ -119,58 +131,24 @@ export async function requireStoreOwnership(req, res, next) {
     }
 
     const db = getDB();
-    const storesCollection = db.collection("stores");
 
-    let store = await storesCollection.findOne({
+    const store = await db.collection("stores").findOne({
       managerId: req.user.id,
     });
 
     if (!store) {
-      const newStore = {
-        name: req.user.name
-          ? `${req.user.name}'s Store`
-          : "My Store",
-        managerId: req.user.id,
-        status: "active",
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      try {
-        const insertResult = await storesCollection.insertOne(newStore);
-
-        store = {
-          _id: insertResult.insertedId,
-          ...newStore,
-        };
-      } catch (insertError) {
-        // Another request may have created this manager's store.
-        if (insertError.code === 11000) {
-          store = await storesCollection.findOne({
-            managerId: req.user.id,
-          });
-
-          if (!store) {
-            throw insertError;
-          }
-        } else {
-          throw insertError;
-        }
-      }
+      return res.status(404).json({
+        success: false,
+        message: "Store not found. Please register your store first.",
+        code: "STORE_NOT_FOUND",
+      });
     }
-
-    req.manager = {
-      id: req.user.id,
-      name: req.user.name,
-      email: req.user.email,
-      role: req.user.role,
-      photoURL: req.user.photoURL,
-    };
 
     req.store = {
       id: store._id,
       name: store.name,
       status: store.status,
+      registrationStatus: store.registrationStatus || "not_submitted",
       managerId: store.managerId,
     };
 
@@ -185,8 +163,35 @@ export async function requireStoreOwnership(req, res, next) {
   }
 }
 
+// Allow product management only after admin approval.
+export function requireApprovedStore(req, res, next) {
+  if (!req.store) {
+    return res.status(404).json({
+      success: false,
+      message: "Store not found",
+      code: "STORE_NOT_FOUND",
+    });
+  }
+
+  if (
+    req.store.status !== "active" ||
+    req.store.registrationStatus !== "approved"
+  ) {
+    return res.status(403).json({
+      success: false,
+      message: "Your store must be approved before managing products.",
+      code: "STORE_NOT_APPROVED",
+      storeStatus: req.store.status,
+      registrationStatus: req.store.registrationStatus,
+    });
+  }
+
+  next();
+}
+
 export default {
   requireAuth,
   requireManager,
   requireStoreOwnership,
+  requireApprovedStore,
 };
