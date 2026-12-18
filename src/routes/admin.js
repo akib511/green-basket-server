@@ -2170,4 +2170,334 @@ router.get("/transactions", requireAuth, requireAdmin, async (req, res) => {
     });
   }
 });
+
+// GET /api/admin/analytics
+router.get("/analytics", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+
+    const range = req.query.range || "30d";
+    const now = new Date();
+
+    let startDate = null;
+    let previousStartDate = null;
+    let previousEndDate = null;
+
+    if (range === "7d") {
+      startDate = new Date(now);
+      startDate.setDate(startDate.getDate() - 6);
+      startDate.setHours(0, 0, 0, 0);
+
+      previousEndDate = new Date(startDate);
+      previousEndDate.setMilliseconds(-1);
+
+      previousStartDate = new Date(previousEndDate);
+      previousStartDate.setDate(previousStartDate.getDate() - 6);
+      previousStartDate.setHours(0, 0, 0, 0);
+    } else if (range === "30d") {
+      startDate = new Date(now);
+      startDate.setDate(startDate.getDate() - 29);
+      startDate.setHours(0, 0, 0, 0);
+
+      previousEndDate = new Date(startDate);
+      previousEndDate.setMilliseconds(-1);
+
+      previousStartDate = new Date(previousEndDate);
+      previousStartDate.setDate(previousStartDate.getDate() - 29);
+      previousStartDate.setHours(0, 0, 0, 0);
+    } else if (range === "12m") {
+      startDate = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+
+      previousEndDate = new Date(startDate);
+      previousEndDate.setMilliseconds(-1);
+
+      previousStartDate = new Date(
+        previousEndDate.getFullYear(),
+        previousEndDate.getMonth() - 11,
+        1
+      );
+    } else if (range !== "all") {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date range",
+      });
+    }
+
+    const ordersCollection = db.collection("orders");
+    const usersCollection = db.collection("users");
+
+    const allPaidOrders = await ordersCollection
+      .find({ paymentStatus: "paid" })
+      .sort({ createdAt: 1 })
+      .toArray();
+
+    const isWithinRange = (date, start, end = now) => {
+      const value = new Date(date);
+
+      if (Number.isNaN(value.getTime())) return false;
+
+      return (
+        (!start || value >= start) &&
+        value <= end
+      );
+    };
+
+    const currentPaidOrders = allPaidOrders.filter((order) =>
+      isWithinRange(order.createdAt, startDate, now)
+    );
+
+    const previousPaidOrders =
+      range === "all"
+        ? []
+        : allPaidOrders.filter((order) =>
+            isWithinRange(
+              order.createdAt,
+              previousStartDate,
+              previousEndDate
+            )
+          );
+
+    const totalRevenue = currentPaidOrders.reduce(
+      (sum, order) => sum + Number(order.totalAmount || 0),
+      0
+    );
+
+    const previousRevenue = previousPaidOrders.reduce(
+      (sum, order) => sum + Number(order.totalAmount || 0),
+      0
+    );
+
+    const calculateGrowth = (current, previous) => {
+      if (previous === 0) return current > 0 ? 100 : 0;
+
+      return ((current - previous) / previous) * 100;
+    };
+
+    const customerQuery = { role: "customer" };
+
+    const customers = await usersCollection
+      .find(customerQuery)
+      .toArray();
+
+    const currentCustomers = customers.filter((user) =>
+      isWithinRange(user.createdAt, startDate, now)
+    );
+
+    const previousCustomers =
+      range === "all"
+        ? []
+        : customers.filter((user) =>
+            isWithinRange(
+              user.createdAt,
+              previousStartDate,
+              previousEndDate
+            )
+          );
+
+    const uniqueCurrentCustomers = new Set(
+      currentPaidOrders.map((order) => String(order.userId))
+    );
+
+    const firstPurchaseByCustomer = new Map();
+
+    allPaidOrders.forEach((order) => {
+      const userId = String(order.userId);
+      const orderDate = new Date(order.createdAt);
+
+      if (!firstPurchaseByCustomer.has(userId)) {
+        firstPurchaseByCustomer.set(userId, orderDate);
+      }
+    });
+
+    const newCustomers = [...uniqueCurrentCustomers].filter((userId) => {
+      const firstPurchase = firstPurchaseByCustomer.get(userId);
+
+      return (
+        firstPurchase &&
+        isWithinRange(firstPurchase, startDate, now)
+      );
+    }).length;
+
+    const returningCustomers =
+      uniqueCurrentCustomers.size - newCustomers;
+
+    // Order Status Analytics
+    const allOrders = await ordersCollection
+      .find({
+        ...(startDate ? { createdAt: { $gte: startDate, $lte: now } } : {}),
+      })
+      .toArray();
+
+    const orderStatusMap = new Map();
+
+    allOrders.forEach((order) => {
+      const status = String(order.orderStatus || "pending").toLowerCase();
+
+      orderStatusMap.set(
+        status,
+        (orderStatusMap.get(status) || 0) + 1
+      );
+    });
+
+    const orderAnalytics = [...orderStatusMap.entries()].map(
+      ([status, count]) => ({
+        status,
+        count,
+      })
+    );
+
+    // Revenue Analytics
+    const revenueMap = new Map();
+
+    const createLabel = (date) => {
+      if (range === "7d" || range === "30d") {
+        return date.toLocaleDateString("en-GB", {
+          day: "2-digit",
+          month: "short",
+        });
+      }
+
+      return date.toLocaleDateString("en-GB", {
+        month: "short",
+        year: "numeric",
+      });
+    };
+
+    const getPeriodKey = (date) => {
+      if (range === "7d" || range === "30d") {
+        return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+      }
+
+      return `${date.getFullYear()}-${date.getMonth()}`;
+    };
+
+    if (range === "7d" || range === "30d") {
+      const days = range === "7d" ? 7 : 30;
+
+      for (let index = days - 1; index >= 0; index--) {
+        const date = new Date(now);
+        date.setDate(date.getDate() - index);
+        date.setHours(0, 0, 0, 0);
+
+        revenueMap.set(getPeriodKey(date), {
+          label: createLabel(date),
+          revenue: 0,
+          orders: 0,
+        });
+      }
+    } else {
+      const months = range === "12m" ? 12 : 12;
+
+      for (let index = months - 1; index >= 0; index--) {
+        const date = new Date(
+          now.getFullYear(),
+          now.getMonth() - index,
+          1
+        );
+
+        revenueMap.set(getPeriodKey(date), {
+          label: createLabel(date),
+          revenue: 0,
+          orders: 0,
+        });
+      }
+    }
+
+    currentPaidOrders.forEach((order) => {
+      const date = new Date(order.createdAt);
+      const key = getPeriodKey(date);
+
+      if (!revenueMap.has(key)) {
+        revenueMap.set(key, {
+          label: createLabel(date),
+          revenue: 0,
+          orders: 0,
+        });
+      }
+
+      const entry = revenueMap.get(key);
+
+      entry.revenue += Number(order.totalAmount || 0);
+      entry.orders += 1;
+    });
+
+    const revenueAnalytics = [...revenueMap.values()];
+
+    // Top Selling Products
+    const productMap = new Map();
+
+    currentPaidOrders.forEach((order) => {
+      (order.items || []).forEach((item) => {
+        const productId = String(
+          item.productId || item.productName || "unknown"
+        );
+
+        if (!productMap.has(productId)) {
+          productMap.set(productId, {
+            name: item.productName || "Unknown Product",
+            imageUrl: item.imageUrl || item.image || "",
+            totalSold: 0,
+            revenue: 0,
+          });
+        }
+
+        const product = productMap.get(productId);
+        const quantity = Number(item.quantity || 0);
+        const price = Number(item.price || 0);
+
+        product.totalSold += quantity;
+        product.revenue += Number(
+          item.subtotal || price * quantity
+        );
+      });
+    });
+
+    const topProducts = [...productMap.values()]
+      .sort((a, b) => b.totalSold - a.totalSold)
+      .slice(0, 5);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        summary: {
+          totalRevenue,
+          totalOrders: allOrders.length,
+          totalCustomers: customers.length,
+          averageOrderValue:
+            currentPaidOrders.length > 0
+              ? totalRevenue / currentPaidOrders.length
+              : 0,
+          revenueGrowth: calculateGrowth(
+            totalRevenue,
+            previousRevenue
+          ),
+          orderGrowth: calculateGrowth(
+            allOrders.length,
+            previousPaidOrders.length
+          ),
+          customerGrowth: calculateGrowth(
+            currentCustomers.length,
+            previousCustomers.length
+          ),
+        },
+        revenueAnalytics,
+        orderAnalytics,
+        topProducts,
+        customerAnalytics: {
+          newCustomers,
+          returningCustomers,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Admin Analytics Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Failed to fetch analytics",
+    });
+  }
+});
+
+
 export { router as adminRouter };
