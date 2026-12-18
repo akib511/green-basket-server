@@ -16,6 +16,7 @@ import {
   paymentsRouter,
   handleStripeWebhook,
 } from "./routes/payments.js";
+import { notificationsRouter } from "./routes/notifications.js";
 
 const app = express();
 
@@ -59,6 +60,7 @@ app.use("/api/categories", categoryRouter);
 app.use("/api/shop", shopRouter);
 app.use("/api/cart", cartRouter);
 app.use("/api/orders", ordersRouter);
+app.use("/api/customer/notifications", notificationsRouter);
 app.use("/api/wishlist", wishlistRouter);
 app.use("/api/reviews", reviewsRouter);
 app.use("/api/product-details", productDetailsRouter);
