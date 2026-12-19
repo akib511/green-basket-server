@@ -61,6 +61,8 @@ app.use("/api/shop", shopRouter);
 app.use("/api/cart", cartRouter);
 app.use("/api/orders", ordersRouter);
 app.use("/api/customer/notifications", notificationsRouter);
+app.use("/api/manager/notifications", notificationsRouter);
+app.use("/api/admin/notifications", notificationsRouter);
 app.use("/api/wishlist", wishlistRouter);
 app.use("/api/reviews", reviewsRouter);
 app.use("/api/product-details", productDetailsRouter);

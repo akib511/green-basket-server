@@ -5,28 +5,110 @@ import { requireAuth } from "../middleware/auth.js";
 
 const router = express.Router();
 
+const allowedRoles = new Set(["customer", "manager", "admin"]);
+
 // Helper to get user ID from request
 const getUserId = (req) => req.user.id || req.user._id?.toString();
 
-// GET /api/customer/notifications
-// Return the authenticated customer's notifications with pagination and filtering
+export async function createNotification(db, {
+  userId,
+  title,
+  message,
+  type = "system",
+  category = "general",
+  relatedId = "",
+  link = "",
+  dedupeKey = "",
+}) {
+  if (!db || !userId || !title || !message) return null;
+
+  const doc = {
+    userId: String(userId),
+    title,
+    message,
+    type,
+    category,
+    relatedId: relatedId ? String(relatedId) : "",
+    link: link || "",
+    isRead: false,
+    createdAt: new Date(),
+  };
+
+  if (dedupeKey) {
+    doc.dedupeKey = dedupeKey;
+    const result = await db.collection("notifications").updateOne(
+      { dedupeKey },
+      { $setOnInsert: doc },
+      { upsert: true }
+    );
+    return result.upsertedId || null;
+  }
+
+  const result = await db.collection("notifications").insertOne(doc);
+  return result.insertedId;
+}
+
+export async function getNotificationSettings(db) {
+  const defaults = {
+    emailNotifications: true,
+    orderNotifications: true,
+    newCustomerRegistration: true,
+  };
+  if (!db) return defaults;
+  try {
+    const doc = await db.collection("settings").findOne({ type: "general" });
+    return { ...defaults, ...(doc?.values || {}) };
+  } catch {
+    return defaults;
+  }
+}
+
+export async function notifyAdmins(db, payload) {
+  if (!db) return [];
+  const admins = await db
+    .collection("users")
+    .find({ role: "admin" }, { projection: { _id: 1, id: 1 } })
+    .toArray();
+  const ids = [];
+  for (const admin of admins) {
+    const adminId = String(admin.id || admin._id);
+    const dedupeKey = payload.dedupeKey ? `${payload.dedupeKey}:admin:${adminId}` : "";
+    const id = await createNotification(db, { ...payload, userId: adminId, dedupeKey });
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
+function ensureRole(req, res) {
+  if (!allowedRoles.has(req.user?.role)) {
+    res.status(403).json({
+      success: false,
+      message: "Notifications are not available for this account.",
+    });
+    return false;
+  }
+  return true;
+}
+
+// GET /api/customer/notifications, /api/manager/notifications, /api/admin/notifications
+// Return the authenticated user's notifications with pagination and filtering
 router.get("/", requireAuth, async (req, res) => {
+  if (!ensureRole(req, res)) return;
   try {
     const db = getDB();
     const userId = getUserId(req);
 
     // Parse query parameters
-    const limit = Math.min(parseInt(req.query.limit) || 20, 100);
-    const page = parseInt(req.query.page) || 1;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const sort = req.query.sort === "oldest" ? 1 : -1;
 
     const skip = (page - 1) * limit;
 
     // Build query based on filter
     let query = { userId };
-    if (req.query.unread !== undefined) {
-      query.isRead = req.query.unread === "true" ? false : true;
-    }
+    if (req.query.unread === "true") query.isRead = false;
+    if (req.query.read === "true") query.isRead = true;
 
     const notifications = await db.collection("notifications")
       .find(query)
@@ -64,9 +146,10 @@ router.get("/", requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/customer/notifications/unread-count
-// Return the authenticated customer's unread notification count
+// GET /notifications/unread-count
+// Return the authenticated user's unread notification count
 router.get("/unread-count", requireAuth, async (req, res) => {
+  if (!ensureRole(req, res)) return;
   try {
     const db = getDB();
     const userId = getUserId(req);
@@ -88,9 +171,10 @@ router.get("/unread-count", requireAuth, async (req, res) => {
   }
 });
 
-// PATCH /api/customer/notifications/:id/read
+// PATCH /notifications/:id/read
 // Mark one notification as read
 router.patch("/:id/read", requireAuth, async (req, res) => {
+  if (!ensureRole(req, res)) return;
   try {
     const db = getDB();
     const userId = getUserId(req);
@@ -121,7 +205,7 @@ router.patch("/:id/read", requireAuth, async (req, res) => {
     res.json({
       success: true,
       message: "Notification marked as read",
-      data: result.value,
+      data: result,
     });
   } catch (error) {
     console.error("Patch Notification Read Error:", error);
@@ -132,9 +216,10 @@ router.patch("/:id/read", requireAuth, async (req, res) => {
   }
 });
 
-// PATCH /api/customer/notifications/read-all
+// PATCH /notifications/read-all
 // Mark all notifications as read
 router.patch("/read-all", requireAuth, async (req, res) => {
+  if (!ensureRole(req, res)) return;
   try {
     const db = getDB();
     const userId = getUserId(req);
@@ -159,9 +244,10 @@ router.patch("/read-all", requireAuth, async (req, res) => {
   }
 });
 
-// DELETE /api/customer/notifications/:id
+// DELETE /notifications/:id
 // Delete one notification
 router.delete("/:id", requireAuth, async (req, res) => {
+  if (!ensureRole(req, res)) return;
   try {
     const db = getDB();
     const userId = getUserId(req);
@@ -199,9 +285,10 @@ router.delete("/:id", requireAuth, async (req, res) => {
   }
 });
 
-// DELETE /api/customer/notifications
+// DELETE /notifications
 // Delete all notifications
 router.delete("/", requireAuth, async (req, res) => {
+  if (!ensureRole(req, res)) return;
   try {
     const db = getDB();
     const userId = getUserId(req);
