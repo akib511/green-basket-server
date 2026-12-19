@@ -2,6 +2,7 @@ import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import { requireAuth } from "../middleware/auth.js";
+import { createNotification, getNotificationSettings, notifyAdmins } from "./notifications.js";
 
 const router = express.Router();
 
@@ -13,6 +14,68 @@ const managerStatusTransitions = {
   processing: ["shipped"],
   shipped: ["delivered"],
 };
+
+// Create customer order notification
+async function createOrderNotification({
+  db,
+  userId,
+  orderId,
+  orderNumber,
+  status,
+}) {
+  const notificationMessages = {
+    pending: {
+      title: "Order Placed Successfully",
+      message: `Your order #${orderNumber} has been placed successfully.`,
+      category: "order_placed",
+    },
+    confirmed: {
+      title: "Order Confirmed",
+      message: `Your order #${orderNumber} has been confirmed.`,
+      category: "order_confirmed",
+    },
+    processing: {
+      title: "Order Processing",
+      message: `Your order #${orderNumber} is now being processed.`,
+      category: "order_processing",
+    },
+    shipped: {
+      title: "Order Shipped",
+      message: `Your order #${orderNumber} is on the way.`,
+      category: "order_shipped",
+    },
+    delivered: {
+      title: "Order Delivered",
+      message: `Your order #${orderNumber} has been delivered successfully.`,
+      category: "order_delivered",
+    },
+    cancelled: {
+      title: "Order Cancelled",
+      message: `Your order #${orderNumber} has been cancelled.`,
+      category: "order_cancelled",
+    },
+  };
+
+  const notification = notificationMessages[status];
+
+  if (!notification) return;
+
+  try {
+    await db.collection("notifications").insertOne({
+      userId,
+      title: notification.title,
+      message: notification.message,
+      type: "order",
+      category: notification.category,
+      relatedId: String(orderId),
+      link: `/customer/orders?highlight=${String(orderId)}`,
+      isRead: false,
+      createdAt: new Date(),
+    });
+  } catch (error) {
+    console.error("Create Order Notification Error:", error.message);
+  }
+}
 
 function checkRole(req, res) {
   if (!allowedRoles.includes(req.user?.role)) {
@@ -46,11 +109,8 @@ async function getManagerOrderFilter(db, managerId) {
     managerId,
   });
 
-  const conditions = [
-    { managerId },
-  ];
+  const conditions = [{ managerId }];
 
-  // Support older orders that may not have managerId.
   if (store) {
     conditions.push({
       managerId: { $exists: false },
@@ -225,9 +285,33 @@ router.post("/", requireAuth, async (req, res) => {
       });
     }
 
+    // Low stock notifications for managers (threshold <= 5)
+    for (const reserved of reservedProducts) {
+      const product = products.find((p) => p._id.toString() === reserved.productId.toString());
+      if (!product?.managerId) continue;
+      const newStock = Number(product.stock) - Number(reserved.quantity);
+      if (newStock <= 5) {
+        await createNotification(db, {
+          userId: product.managerId,
+          title: newStock <= 0 ? "Product Out of Stock" : "Low Stock Alert",
+          message:
+            newStock <= 0
+              ? `${product.name} is now out of stock.`
+              : `${product.name} stock is low (${newStock} left).`,
+          type: "stock",
+          category: "manager_low_stock",
+          relatedId: product._id,
+          link: `/manager/products?highlight=${String(product._id)}`,
+          dedupeKey: `manager_low_stock:${String(product._id)}:${newStock}`,
+        });
+      }
+    }
+
+    const settings = await getNotificationSettings(db);
     const now = new Date();
     const createdOrders = [];
 
+    // Create separate orders for each store
     for (const group of groupedOrders.values()) {
       const totalAmount = calculateOrderTotal(group.items);
 
@@ -277,12 +361,51 @@ router.post("/", requireAuth, async (req, res) => {
 
       createdOrderIds.push(result.insertedId);
 
-      createdOrders.push({
+      const createdOrder = {
         ...order,
         _id: result.insertedId,
-      });
+      };
+
+      createdOrders.push(createdOrder);
+
+      if (settings.orderNotifications !== false) {
+        // Notify customer when order is placed
+        await createOrderNotification({
+          db,
+          userId: req.user.id,
+          orderId: result.insertedId,
+          orderNumber: order.orderNumber,
+          status: "pending",
+        });
+
+        // Notify store manager about new order
+        if (group.managerId) {
+          await createNotification(db, {
+            userId: group.managerId,
+            title: "New Order Received",
+            message: `New order #${order.orderNumber} was placed for ${group.storeName}.`,
+            type: "order",
+            category: "manager_new_order",
+            relatedId: result.insertedId,
+            link: `/manager/orders?highlight=${String(result.insertedId)}`,
+            dedupeKey: `manager_new_order:${String(result.insertedId)}`,
+          });
+        }
+
+        // Notify admins about new order
+        await notifyAdmins(db, {
+          title: "New Order Placed",
+          message: `Order #${order.orderNumber} was placed by ${order.customerName || "a customer"} (${group.storeName}).`,
+          type: "order",
+          category: "admin_new_order",
+          relatedId: result.insertedId,
+          link: `/admin/dashboard/orders?highlight=${String(result.insertedId)}`,
+          dedupeKey: `admin_new_order:${String(result.insertedId)}`,
+        });
+      }
     }
 
+    // Clear customer cart
     await cartCollection.updateOne(
       {
         userId: req.user.id,
@@ -310,6 +433,7 @@ router.post("/", requireAuth, async (req, res) => {
   } catch (error) {
     console.error("Create Order Error:", error.message);
 
+    // Restore reserved stock
     if (reservedProducts.length > 0) {
       await Promise.all(
         reservedProducts.map(({ productId, quantity }) =>
@@ -323,9 +447,17 @@ router.post("/", requireAuth, async (req, res) => {
       );
     }
 
+    // Remove partially created orders
     if (createdOrderIds.length > 0) {
       await orderCollection.deleteMany({
         _id: { $in: createdOrderIds },
+      });
+
+      await db.collection("notifications").deleteMany({
+        relatedId: {
+          $in: createdOrderIds.map((id) => id.toString()),
+        },
+        category: "order_placed",
       });
     }
 
@@ -597,6 +729,7 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
       });
     }
 
+    // Restore product stock
     await Promise.all(
       order.items.map((item) =>
         db.collection("products").updateOne(
@@ -611,6 +744,29 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
         )
       )
     );
+
+    // Notify customer about cancellation
+    await createOrderNotification({
+      db,
+      userId: order.userId,
+      orderId: order._id,
+      orderNumber: order.orderNumber,
+      status: "cancelled",
+    });
+
+    // Notify manager about cancellation
+    if (order.managerId) {
+      await createNotification(db, {
+        userId: order.managerId,
+        title: "Order Cancelled",
+        message: `Customer cancelled order #${order.orderNumber}.`,
+        type: "order",
+        category: "manager_order_cancelled",
+        relatedId: order._id,
+        link: `/manager/orders?highlight=${String(order._id)}`,
+        dedupeKey: `manager_order_cancelled:${String(order._id)}`,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -713,6 +869,15 @@ router.patch(
           message: "Order status changed. Please refresh and try again.",
         });
       }
+
+      // Notify customer about order status update
+      await createOrderNotification({
+        db,
+        userId: order.userId,
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        status: orderStatus,
+      });
 
       return res.status(200).json({
         success: true,

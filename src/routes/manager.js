@@ -7,6 +7,7 @@ import {
   requireStoreOwnership,
   requireApprovedStore,
 } from "../middleware/auth.js";
+import { createNotification, notifyAdmins } from "./notifications.js";
 
 const router = express.Router();
 
@@ -389,6 +390,27 @@ router.post("/store", ...managerMiddleware, async (req, res) => {
       };
     }
 
+    await createNotification(db, {
+      userId: req.user.id,
+      title: "Store Application Submitted",
+      message: `Your store "${cleanName}" was submitted for admin approval.`,
+      type: "store",
+      category: "manager_store_submitted",
+      relatedId: store._id,
+      link: "/manager/store",
+      dedupeKey: `manager_store_submitted:${String(store._id)}:${store.updatedAt}`,
+    });
+
+    await notifyAdmins(db, {
+      title: "New Store Registration",
+      message: `${cleanName} was submitted by ${req.user.name || "a manager"} for approval.`,
+      type: "store",
+      category: "admin_new_store",
+      relatedId: store._id,
+      link: `/admin/dashboard/stores?highlight=${String(store._id)}`,
+      dedupeKey: `admin_new_store:${String(store._id)}:${store.updatedAt}`,
+    });
+
     res.status(201).json({
       success: true,
       message: "Store registration submitted successfully. Waiting for admin approval.",
@@ -686,6 +708,32 @@ router.post("/products", ...approvedStoreMiddleware, async (req, res) => {
 
     const result = await db.collection("products").insertOne(newProduct);
 
+    if (numericStock <= 5) {
+      await createNotification(db, {
+        userId: req.user.id,
+        title: numericStock <= 0 ? "Product Out of Stock" : "Low Stock Alert",
+        message:
+          numericStock <= 0
+            ? `${newProduct.name} is out of stock.`
+            : `${newProduct.name} stock is low (${numericStock} left).`,
+        type: "stock",
+        category: "manager_low_stock",
+        relatedId: result.insertedId,
+        link: `/manager/products?highlight=${String(result.insertedId)}`,
+        dedupeKey: `manager_low_stock:${String(result.insertedId)}:${numericStock}`,
+      });
+    }
+
+    await notifyAdmins(db, {
+      title: "New Product Added",
+      message: `${newProduct.name} was added by ${req.user.name || "a manager"}.`,
+      type: "product",
+      category: "admin_new_product",
+      relatedId: result.insertedId,
+      link: `/admin/dashboard/products?highlight=${String(result.insertedId)}`,
+      dedupeKey: `admin_new_product:${String(result.insertedId)}`,
+    });
+
     res.status(201).json({
       success: true,
       message: "Product added successfully",
@@ -844,6 +892,22 @@ router.put("/products/:id", ...approvedStoreMiddleware, async (req, res) => {
     await db.collection("products").updateOne(productFilter, {
       $set: updatedProduct,
     });
+
+    if (numericStock <= 5) {
+      await createNotification(db, {
+        userId: req.user.id,
+        title: numericStock <= 0 ? "Product Out of Stock" : "Low Stock Alert",
+        message:
+          numericStock <= 0
+            ? `${updatedProduct.name} is out of stock.`
+            : `${updatedProduct.name} stock is low (${numericStock} left).`,
+        type: "stock",
+        category: "manager_low_stock",
+        relatedId: existingProduct._id,
+        link: `/manager/products?highlight=${String(existingProduct._id)}`,
+        dedupeKey: `manager_low_stock:${String(existingProduct._id)}:${numericStock}`,
+      });
+    }
 
     res.status(200).json({
       success: true,

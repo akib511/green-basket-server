@@ -3,6 +3,7 @@ import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import { requireAuth } from "../middleware/auth.js";
+import { createNotification } from "./notifications.js";
 
 const router = express.Router();
 
@@ -293,6 +294,20 @@ router.post("/", async (req, res) => {
     };
 
     const result = await db.collection("reviews").insertOne(review);
+
+    // Notify manager about new review (if product has owner)
+    if (product.managerId) {
+      await createNotification(db, {
+        userId: product.managerId,
+        title: "New Product Review",
+        message: `${req.user.name || "A customer"} left a ${review.rating}-star review on ${product.name || "your product"}.`,
+        type: "review",
+        category: "manager_new_review",
+        relatedId: result.insertedId,
+        link: `/manager/reviews?highlight=${String(result.insertedId)}&productId=${String(product._id)}`,
+        dedupeKey: `manager_new_review:${String(result.insertedId)}`,
+      });
+    }
 
     return res.status(201).json({
       success: true,

@@ -1,8 +1,10 @@
-﻿import express from "express";
+﻿
+import express from "express";
 import Stripe from "stripe";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import { requireAuth } from "../middleware/auth.js";
+import { createNotification, getNotificationSettings, notifyAdmins } from "./notifications.js";
 
 const router = express.Router();
 
@@ -23,13 +25,104 @@ const generateOrderNumber = () => {
 
 const parseOrderIds = (value) => {
   let orderIds = [];
+
   try {
     orderIds = JSON.parse(value || "[]");
   } catch {
     return [];
   }
+
   if (!Array.isArray(orderIds)) return [];
-  return orderIds.filter((id) => ObjectId.isValid(id)).map((id) => new ObjectId(id));
+
+  return orderIds
+    .filter((id) => ObjectId.isValid(id))
+    .map((id) => new ObjectId(id));
+};
+
+// Create payment notification without duplicates
+const createPaymentNotification = async ({
+  db,
+  userId,
+  orderId,
+  orderNumber,
+  status,
+  paymentReference,
+}) => {
+  const notificationMessages = {
+    success: {
+      title: "Payment Successful",
+      message: `Your payment for order #${orderNumber} was successful.`,
+      category: "payment_success",
+    },
+    failed: {
+      title: "Payment Failed",
+      message: `Your payment for order #${orderNumber} could not be completed. Please try again.`,
+      category: "payment_failed",
+    },
+    expired: {
+      title: "Payment Expired",
+      message: `Your payment session for order #${orderNumber} has expired.`,
+      category: "payment_expired",
+    },
+  };
+
+  const notification = notificationMessages[status];
+
+  if (!notification) return;
+
+  try {
+    const dedupeKey = `${notification.category}:${paymentReference}:${orderId}`;
+
+    await db.collection("notifications").updateOne(
+      { dedupeKey },
+      {
+        $setOnInsert: {
+          userId,
+          title: notification.title,
+          message: notification.message,
+          type: "payment",
+          category: notification.category,
+          relatedId: String(orderId),
+          dedupeKey,
+          link: `/customer/orders?highlight=${String(orderId)}`,
+          isRead: false,
+          createdAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+  } catch (error) {
+    console.error("Create Payment Notification Error:", error.message);
+  }
+};
+
+const notifyPaymentIssue = async ({ db, order, status, reference }) => {
+  if (!order || (status !== "failed" && status !== "expired")) return;
+  const settings = await getNotificationSettings(db);
+  if (settings.orderNotifications === false) return;
+
+  const label = status === "failed" ? "Failed" : "Expired";
+  if (order.managerId) {
+    await createNotification(db, {
+      userId: order.managerId,
+      title: `Payment ${label}`,
+      message: `Payment for order #${order.orderNumber} ${status === "failed" ? "failed" : "expired"}.`,
+      type: "payment",
+      category: `manager_payment_${status}`,
+      relatedId: order._id,
+      link: `/manager/orders?highlight=${String(order._id)}`,
+      dedupeKey: `manager_payment_${status}:${String(order._id)}:${reference}`,
+    });
+  }
+  await notifyAdmins(db, {
+    title: `Transaction ${label}`,
+    message: `Payment for order #${order.orderNumber} ${status === "failed" ? "failed" : "expired"}.`,
+    type: "payment",
+    category: `admin_payment_${status}`,
+    relatedId: order._id,
+    link: `/admin/dashboard/transactions?highlight=${String(order._id)}`,
+    dedupeKey: `admin_payment_${status}:${String(order._id)}:${reference}`,
+  });
 };
 
 const markOrdersPaidAndClearCart = async ({
@@ -64,7 +157,6 @@ const markOrdersPaidAndClearCart = async ({
       $set: {
         paymentStatus: "paid",
         paymentMethod: "stripe",
-        // Paid orders start as pending until the store manager accepts/processes them.
         orderStatus: "pending",
         stripeSessionId: session.id,
         stripePaymentIntentId:
@@ -85,12 +177,55 @@ const markOrdersPaidAndClearCart = async ({
     })
     .toArray();
 
+  // Notify customer, manager, and admins about successful payment.
+  // The same Stripe session will not create duplicate notifications.
+  const settings = await getNotificationSettings(db);
+  for (const order of paidOrders) {
+    await createPaymentNotification({
+      db,
+      userId,
+      orderId: order._id,
+      orderNumber: order.orderNumber,
+      status: "success",
+      paymentReference: session.id,
+    });
+
+    if (order.managerId) {
+      await createNotification(db, {
+        userId: order.managerId,
+        title: "Payment Received",
+        message: `Payment received for order #${order.orderNumber}.`,
+        type: "payment",
+        category: "manager_payment_received",
+        relatedId: order._id,
+        link: `/manager/orders?highlight=${String(order._id)}`,
+        dedupeKey: `manager_payment_received:${String(order._id)}:${session.id}`,
+      });
+    }
+
+    if (settings.orderNotifications !== false) {
+      await notifyAdmins(db, {
+        title: "Successful Transaction",
+        message: `Payment received for order #${order.orderNumber} (${Number(order.totalAmount || 0).toLocaleString("en-BD")} BDT).`,
+        type: "payment",
+        category: "admin_payment_success",
+        relatedId: order._id,
+        link: `/admin/dashboard/transactions?highlight=${String(order._id)}`,
+        dedupeKey: `admin_payment_success:${String(order._id)}:${session.id}`,
+      });
+    }
+  }
+
   const purchasedProductIds = [
-    ...new Set(paidOrders.flatMap((order) => (order.items || []).map((item) => String(item.productId)))),
+    ...new Set(
+      paidOrders.flatMap((order) =>
+        (order.items || []).map((item) => String(item.productId))
+      )
+    ),
   ];
 
   let cartUpdated = 0;
-  // Buy Now must not touch the cart; only full cart checkout clears it.
+
   if (clearCart && purchasedProductIds.length > 0) {
     const cartResult = await cartCollection.updateOne(
       { userId },
@@ -103,10 +238,15 @@ const markOrdersPaidAndClearCart = async ({
         $set: { updatedAt: new Date() },
       }
     );
+
     cartUpdated = cartResult.modifiedCount || 0;
   }
 
-  return { updated: result.modifiedCount || 0, cartUpdated, paidOrders };
+  return {
+    updated: result.modifiedCount || 0,
+    cartUpdated,
+    paidOrders,
+  };
 };
 
 // POST /api/payments/create-checkout-session
@@ -142,8 +282,8 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     const productCollection = db.collection("products");
     const orderCollection = db.collection("orders");
 
-    // Checkout source: explicit items (Buy Now / selected) OR full cart.
     let checkoutItems = [];
+
     if (Array.isArray(requestedItems) && requestedItems.length > 0) {
       checkoutItems = requestedItems.map((it) => ({
         productId: String(it?.productId || ""),
@@ -160,6 +300,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
           message: "Your cart is empty",
         });
       }
+
       checkoutItems = cart.items.map((item) => ({
         productId: String(item.productId),
         quantity: Number(item.quantity),
@@ -168,19 +309,31 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     }
 
     if (!checkoutItems.length) {
-      return res.status(400).json({ success: false, message: "No items selected for checkout" });
+      return res.status(400).json({
+        success: false,
+        message: "No items selected for checkout",
+      });
     }
 
     for (const item of checkoutItems) {
       if (!ObjectId.isValid(item.productId)) {
-        return res.status(400).json({ success: false, message: "Invalid product in checkout" });
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product in checkout",
+        });
       }
+
       if (!Number.isInteger(item.quantity) || item.quantity < 1) {
-        return res.status(400).json({ success: false, message: "Quantity must be a positive integer" });
+        return res.status(400).json({
+          success: false,
+          message: "Quantity must be a positive integer",
+        });
       }
     }
 
-    const productIds = checkoutItems.map((item) => new ObjectId(item.productId));
+    const productIds = checkoutItems.map(
+      (item) => new ObjectId(item.productId)
+    );
 
     const products = await productCollection
       .find({
@@ -369,9 +522,15 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     const clientUrl =
       process.env.CLIENT_URL || "http://localhost:3000";
 
-    // Preserve single-item checkout context on cancel.
-    const singleItem = Array.isArray(requestedItems) && requestedItems.length === 1 ? requestedItems[0] : null;
-    const cancelParams = new URLSearchParams({ payment: "cancelled" });
+    const singleItem =
+      Array.isArray(requestedItems) && requestedItems.length === 1
+        ? requestedItems[0]
+        : null;
+
+    const cancelParams = new URLSearchParams({
+      payment: "cancelled",
+    });
+
     if (singleItem?.productId) {
       cancelParams.set("productId", String(singleItem.productId));
       cancelParams.set("qty", String(singleItem.quantity || 1));
@@ -462,8 +621,6 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
 });
 
 // POST /api/payments/confirm
-// Fallback confirmation for local/dev when Stripe webhooks are not delivered.
-// Verifies the Checkout Session directly with Stripe and updates orders/cart idempotently.
 router.post("/confirm", requireAuth, async (req, res) => {
   try {
     const { sessionId } = req.body || {};
@@ -486,6 +643,7 @@ router.post("/confirm", requireAuth, async (req, res) => {
     }
 
     const sessionUserId = session.metadata?.userId;
+
     if (!sessionUserId || sessionUserId !== req.user.id) {
       return res.status(403).json({
         success: false,
@@ -504,6 +662,7 @@ router.post("/confirm", requireAuth, async (req, res) => {
     }
 
     const orderIds = parseOrderIds(session.metadata?.orderIds);
+
     if (orderIds.length === 0) {
       return res.status(400).json({
         success: false,
@@ -512,7 +671,12 @@ router.post("/confirm", requireAuth, async (req, res) => {
     }
 
     const db = getDB();
-    const { updated, cartUpdated, paidOrders } = await markOrdersPaidAndClearCart({
+
+    const {
+      updated,
+      cartUpdated,
+      paidOrders,
+    } = await markOrdersPaidAndClearCart({
       db,
       userId: req.user.id,
       orderIds,
@@ -529,11 +693,17 @@ router.post("/confirm", requireAuth, async (req, res) => {
       data: {
         updatedOrders: updated,
         cartUpdated,
-        orders: paidOrders.map((o) => ({ _id: o._id, orderNumber: o.orderNumber, paymentStatus: o.paymentStatus, orderStatus: o.orderStatus })),
+        orders: paidOrders.map((order) => ({
+          _id: order._id,
+          orderNumber: order.orderNumber,
+          paymentStatus: order.paymentStatus,
+          orderStatus: order.orderStatus,
+        })),
       },
     });
   } catch (error) {
     console.error("Payment confirmation error:", error);
+
     return res.status(500).json({
       success: false,
       message: error.message || "Failed to confirm payment",
@@ -563,6 +733,7 @@ export const handleStripeWebhook = async (req, res) => {
 
     console.log("Stripe Webhook Event:", event.type);
 
+    // Payment successful
     if (
       event.type === "checkout.session.completed" ||
       event.type === "checkout.session.async_payment_succeeded"
@@ -570,7 +741,6 @@ export const handleStripeWebhook = async (req, res) => {
       const session = event.data.object;
 
       if (session.payment_status !== "paid") {
-        console.log("Stripe payment is not completed yet.");
         return res.status(200).json({
           received: true,
           message: "Payment is not completed yet",
@@ -587,27 +757,107 @@ export const handleStripeWebhook = async (req, res) => {
         });
       }
 
-      const { updated, cartUpdated } = await markOrdersPaidAndClearCart({
-        db,
-        userId,
-        orderIds,
-        session,
-        clearCart: session.metadata?.checkoutType !== "single",
-      });
+      const { updated, cartUpdated } =
+        await markOrdersPaidAndClearCart({
+          db,
+          userId,
+          orderIds,
+          session,
+          clearCart: session.metadata?.checkoutType !== "single",
+        });
 
       console.log("Orders marked as paid:", updated);
-      console.log("Purchased cart items removed (cart updated count):", cartUpdated);
+      console.log("Purchased cart items removed:", cartUpdated);
       console.log("Stripe payment successfully processed:", session.id);
     }
 
+    // Card payment failed
+    if (event.type === "payment_intent.payment_failed") {
+      const paymentIntent = event.data.object;
+
+      const userId = paymentIntent.metadata?.userId;
+      const orderIds = parseOrderIds(
+        paymentIntent.metadata?.orderIds
+      );
+
+      if (userId && orderIds.length > 0) {
+        const failedOrders = await orderCollection
+          .find({
+            _id: { $in: orderIds },
+            userId,
+            paymentStatus: "unpaid",
+          })
+          .toArray();
+
+        for (const order of failedOrders) {
+          await createPaymentNotification({
+            db,
+            userId,
+            orderId: order._id,
+            orderNumber: order.orderNumber,
+            status: "failed",
+            paymentReference: paymentIntent.id,
+          });
+          await notifyPaymentIssue({
+            db,
+            order,
+            status: "failed",
+            reference: paymentIntent.id,
+          });
+        }
+      }
+
+      console.log("Card payment failed:", paymentIntent.id);
+    }
+
+    // Checkout session payment failed
+    if (event.type === "checkout.session.async_payment_failed") {
+      const session = event.data.object;
+
+      const userId = session.metadata?.userId;
+      const orderIds = parseOrderIds(session.metadata?.orderIds);
+
+      if (userId && orderIds.length > 0) {
+        const failedOrders = await orderCollection
+          .find({
+            _id: { $in: orderIds },
+            userId,
+            paymentStatus: "unpaid",
+          })
+          .toArray();
+
+        for (const order of failedOrders) {
+          await createPaymentNotification({
+            db,
+            userId,
+            orderId: order._id,
+            orderNumber: order.orderNumber,
+            status: "failed",
+            paymentReference: session.id,
+          });
+          await notifyPaymentIssue({
+            db,
+            order,
+            status: "failed",
+            reference: session.id,
+          });
+        }
+      }
+
+      console.log("Stripe payment failed:", session.id);
+    }
+
+    // Payment session expired
     if (event.type === "checkout.session.expired") {
       const session = event.data.object;
+
+      const userId = session.metadata?.userId;
       const orderIds = parseOrderIds(session.metadata?.orderIds);
 
       const unpaidOrders = await orderCollection
         .find({
           _id: { $in: orderIds },
-          userId: session.metadata?.userId,
+          userId,
           paymentStatus: "unpaid",
           orderStatus: "pending",
         })
@@ -617,6 +867,7 @@ export const handleStripeWebhook = async (req, res) => {
         const result = await orderCollection.updateOne(
           {
             _id: order._id,
+            userId,
             paymentStatus: "unpaid",
             orderStatus: "pending",
           },
@@ -641,6 +892,21 @@ export const handleStripeWebhook = async (req, res) => {
               }
             );
           }
+
+          await createPaymentNotification({
+            db,
+            userId,
+            orderId: order._id,
+            orderNumber: order.orderNumber,
+            status: "expired",
+            paymentReference: session.id,
+          });
+          await notifyPaymentIssue({
+            db,
+            order,
+            status: "expired",
+            reference: session.id,
+          });
         }
       }
 

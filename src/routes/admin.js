@@ -3,6 +3,7 @@ import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import { requireAuth, requireAdmin } from "../middleware/auth.js";
+import { createNotification } from "./notifications.js";
 
 const router = express.Router();
 
@@ -780,6 +781,43 @@ router.patch(
       const updated = await db.collection("stores").findOne({
         _id: new ObjectId(id),
       });
+
+      // Notify manager about store approval/rejection/update
+      if (updated?.managerId) {
+        if (status === "active") {
+          await createNotification(db, {
+            userId: updated.managerId,
+            title: "Store Approved",
+            message: `Your store "${updated.name || "Store"}" has been approved. You can now manage products and orders.`,
+            type: "store",
+            category: "store_approved",
+            relatedId: updated._id,
+            link: "/manager/store",
+            dedupeKey: `store_approved:${String(updated._id)}`,
+          });
+        } else if (status === "rejected") {
+          await createNotification(db, {
+            userId: updated.managerId,
+            title: "Store Application Rejected",
+            message: `Your store "${updated.name || "Store"}" application was rejected. Please review and resubmit.`,
+            type: "store",
+            category: "store_rejected",
+            relatedId: updated._id,
+            link: "/manager/store",
+            dedupeKey: `store_rejected:${String(updated._id)}:${String(updated.updatedAt || "")}`,
+          });
+        } else {
+          await createNotification(db, {
+            userId: updated.managerId,
+            title: "Store Update",
+            message: `Your store "${updated.name || "Store"}" status was updated to ${status}.`,
+            type: "store",
+            category: "store_update",
+            relatedId: updated._id,
+            link: "/manager/store",
+          });
+        }
+      }
 
       return res.status(200).json({
         success: true,
@@ -1998,6 +2036,19 @@ router.post(
       const result = await db.collection("products").insertOne(
         newProduct
       );
+
+      if (store.managerId) {
+        await createNotification(db, {
+          userId: store.managerId,
+          title: "New Product Added to Your Store",
+          message: `${newProduct.name} was added to ${store.name || "your store"}.`,
+          type: "product",
+          category: "manager_product_added",
+          relatedId: result.insertedId,
+          link: `/manager/products?highlight=${String(result.insertedId)}`,
+          dedupeKey: `manager_product_added:${String(result.insertedId)}`,
+        });
+      }
 
       return res.status(201).json({
         success: true,

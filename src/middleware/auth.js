@@ -7,6 +7,59 @@ import { getDB } from "../config/database.js";
 let authInstance;
 let mongoClient;
 
+// Create Admin Notifications after new customer registration
+async function notifyAdminsAboutNewCustomer(user) {
+  try {
+    if (user.role !== "customer") return;
+
+    const db = getDB();
+    const settingsDoc = await db
+      .collection("settings")
+      .findOne({ type: "general" });
+
+    if (settingsDoc?.values?.newCustomerRegistration === false) return;
+
+    const customerId = String(
+      user.id || user._id?.toString() || ""
+    );
+    if (!customerId) return;
+
+    const admins = await db
+      .collection("users")
+      .find({ role: "admin" }, { projection: { _id: 1, id: 1 } })
+      .toArray();
+
+    const now = new Date();
+    for (const admin of admins) {
+      const adminId = String(admin.id || admin._id?.toString() || "");
+      if (!adminId) continue;
+
+      const dedupeKey = `new_customer_registration:${customerId}:admin:${adminId}`;
+      await db.collection("notifications").updateOne(
+        { dedupeKey },
+        {
+          $setOnInsert: {
+            userId: adminId,
+            title: "New Customer Registered",
+            message: `${user.name || "A new customer"} has registered on GreenBasket.`,
+            type: "account",
+            category: "new_customer_registration",
+            relatedId: customerId,
+            link: `/admin/dashboard/users?highlight=${customerId}`,
+            isRead: false,
+            createdAt: now,
+            dedupeKey,
+          },
+        },
+        { upsert: true }
+      );
+    }
+  } catch (error) {
+    // Notification failure must not break customer registration
+    console.error("Admin customer registration notification error:", error);
+  }
+}
+
 async function getAuth() {
   if (!authInstance) {
     const db = getDB();
@@ -34,6 +87,16 @@ async function getAuth() {
         client: mongoClient,
         usePlural: true,
       }),
+
+      databaseHooks: {
+        user: {
+          create: {
+            after: async (user) => {
+              await notifyAdminsAboutNewCustomer(user);
+            },
+          },
+        },
+      },
 
       emailAndPassword: {
         enabled: true,
@@ -197,6 +260,7 @@ export function requireAdmin(req, res, next) {
       message: "Forbidden - admin role required",
     });
   }
+
   next();
 }
 
