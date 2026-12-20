@@ -18,6 +18,9 @@ import {
 } from "./routes/payments.js";
 import { notificationsRouter } from "./routes/notifications.js";
 
+// AI Router
+import { aiRouter } from "./routes/ai.js";
+
 const app = express();
 
 const allowedOrigins = [
@@ -67,6 +70,9 @@ app.use("/api/wishlist", wishlistRouter);
 app.use("/api/reviews", reviewsRouter);
 app.use("/api/product-details", productDetailsRouter);
 app.use("/api/payments", paymentsRouter);
+
+// GreenBasket AI
+app.use("/api/ai", aiRouter);
 
 app.get("/", (req, res) => {
   res.status(200).json({
