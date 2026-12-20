@@ -1,4 +1,5 @@
-﻿import express from "express";
+﻿
+import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import {
@@ -11,10 +12,7 @@ import { createNotification, notifyAdmins } from "./notifications.js";
 
 const router = express.Router();
 
-const managerMiddleware = [
-  requireAuth,
-  requireManager,
-];
+const managerMiddleware = [requireAuth, requireManager];
 
 const storeMiddleware = [
   ...managerMiddleware,
@@ -210,7 +208,6 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
 });
 
 // GET /api/manager/store
-// Get the manager's store information.
 router.get("/store", ...managerMiddleware, async (req, res) => {
   try {
     const db = getDB();
@@ -254,7 +251,6 @@ router.get("/store", ...managerMiddleware, async (req, res) => {
 });
 
 // POST /api/manager/store
-// Register a new store or submit an existing default store for approval.
 router.post("/store", ...managerMiddleware, async (req, res) => {
   try {
     const {
@@ -332,12 +328,14 @@ router.post("/store", ...managerMiddleware, async (req, res) => {
       managerId: req.user.id,
     });
 
-    // An already approved store should be updated via PUT /api/manager/store.
-    if (existingStore?.status === "active" &&
-        existingStore?.registrationStatus === "approved") {
+    if (
+      existingStore?.status === "active" &&
+      existingStore?.registrationStatus === "approved"
+    ) {
       return res.status(409).json({
         success: false,
-        message: "Your store is already approved. Use the store update option to edit details.",
+        message:
+          "Your store is already approved. Use the store update option to edit details.",
         code: "STORE_ALREADY_APPROVED",
       });
     }
@@ -413,7 +411,8 @@ router.post("/store", ...managerMiddleware, async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: "Store registration submitted successfully. Waiting for admin approval.",
+      message:
+        "Store registration submitted successfully. Waiting for admin approval.",
       data: {
         store,
       },
@@ -428,12 +427,17 @@ router.post("/store", ...managerMiddleware, async (req, res) => {
   }
 });
 
-
 // PUT /api/manager/store
-// Update an approved store's details (name, logo, description, etc.)
 router.put("/store", ...managerMiddleware, async (req, res) => {
   try {
-    const { name, description, logoURL, address, contactNumber, category } = req.body;
+    const {
+      name,
+      description,
+      logoURL,
+      address,
+      contactNumber,
+      category,
+    } = req.body;
 
     if (
       typeof name !== "string" ||
@@ -442,52 +446,85 @@ router.put("/store", ...managerMiddleware, async (req, res) => {
       typeof contactNumber !== "string" ||
       typeof category !== "string"
     ) {
-      return res.status(400).json({ success: false, message: "Please provide all required store information" });
+      return res.status(400).json({
+        success: false,
+        message: "Please provide all required store information",
+      });
     }
 
     const cleanName = name.trim();
     const cleanDescription = description.trim();
-    const cleanLogoURL = typeof logoURL === "string" ? logoURL.trim() : "";
+    const cleanLogoURL =
+      typeof logoURL === "string" ? logoURL.trim() : "";
     const cleanAddress = address.trim();
     const cleanContactNumber = contactNumber.trim();
     const cleanCategory = category.trim();
 
     if (
-      cleanName.length < 2 || cleanName.length > 100 ||
-      cleanDescription.length < 10 || cleanDescription.length > 1000 ||
+      cleanName.length < 2 ||
+      cleanName.length > 100 ||
+      cleanDescription.length < 10 ||
+      cleanDescription.length > 1000 ||
       cleanAddress.length < 5 ||
-      cleanContactNumber.length < 7 || cleanContactNumber.length > 20 ||
+      cleanContactNumber.length < 7 ||
+      cleanContactNumber.length > 20 ||
       !cleanCategory
     ) {
-      return res.status(400).json({ success: false, message: "Please provide valid store information" });
+      return res.status(400).json({
+        success: false,
+        message: "Please provide valid store information",
+      });
     }
 
     if (!/^\+?[0-9\s-]{7,20}$/.test(cleanContactNumber)) {
-      return res.status(400).json({ success: false, message: "Please provide a valid contact number" });
+      return res.status(400).json({
+        success: false,
+        message: "Please provide a valid contact number",
+      });
     }
 
     if (cleanLogoURL) {
       try {
         const imageURL = new URL(cleanLogoURL);
-        if (!["http:", "https:"].includes(imageURL.protocol)) throw new Error("Invalid URL");
+
+        if (!["http:", "https:"].includes(imageURL.protocol)) {
+          throw new Error("Invalid URL");
+        }
       } catch {
-        return res.status(400).json({ success: false, message: "Please provide a valid HTTP or HTTPS logo URL" });
+        return res.status(400).json({
+          success: false,
+          message: "Please provide a valid HTTP or HTTPS logo URL",
+        });
       }
     }
 
     const db = getDB();
     const storesCollection = db.collection("stores");
-    const existingStore = await storesCollection.findOne({ managerId: req.user.id });
+    const existingStore = await storesCollection.findOne({
+      managerId: req.user.id,
+    });
 
     if (!existingStore) {
-      return res.status(404).json({ success: false, message: "Store not found. Please register your store first." });
+      return res.status(404).json({
+        success: false,
+        message: "Store not found. Please register your store first.",
+      });
     }
 
-    if (!(existingStore.status === "active" && existingStore.registrationStatus === "approved")) {
-      return res.status(403).json({ success: false, message: "Only approved stores can be updated." });
+    if (
+      !(
+        existingStore.status === "active" &&
+        existingStore.registrationStatus === "approved"
+      )
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Only approved stores can be updated.",
+      });
     }
 
     const now = new Date();
+
     const update = {
       name: cleanName,
       description: cleanDescription,
@@ -500,8 +537,17 @@ router.put("/store", ...managerMiddleware, async (req, res) => {
       updatedAt: now,
     };
 
-    await storesCollection.updateOne({ _id: existingStore._id, managerId: req.user.id }, { $set: update });
-    const store = await storesCollection.findOne({ _id: existingStore._id });
+    await storesCollection.updateOne(
+      {
+        _id: existingStore._id,
+        managerId: req.user.id,
+      },
+      { $set: update }
+    );
+
+    const store = await storesCollection.findOne({
+      _id: existingStore._id,
+    });
 
     res.status(200).json({
       success: true,
@@ -525,11 +571,15 @@ router.put("/store", ...managerMiddleware, async (req, res) => {
     });
   } catch (error) {
     console.error("Update Manager Store Error:", error.message);
-    res.status(500).json({ success: false, message: "Failed to update store details" });
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to update store details",
+    });
   }
 });
+
 // GET /api/manager/products
-// Managers can only see products posted from their own store.
 router.get("/products", ...approvedStoreMiddleware, async (req, res) => {
   try {
     const db = getDB();
@@ -564,8 +614,9 @@ router.get("/products", ...approvedStoreMiddleware, async (req, res) => {
         categoryNames.get(String(product.categoryId || "")) ||
         "Uncategorized",
       storeName: product.storeName || req.store.name,
-      image: product.image || product.images?.[0] || "",
+      image: product.imageUrl || product.image || product.images?.[0] || "",
       unit: product.unit || "",
+      isFeatured: product.isFeatured === true,
       status:
         product.status ||
         (Number(product.stock) > 0 ? "available" : "out_of_stock"),
@@ -601,6 +652,7 @@ router.post("/products", ...approvedStoreMiddleware, async (req, res) => {
       unit,
       stock,
       imageUrl,
+      isFeatured = false,
     } = req.body;
 
     if (
@@ -615,6 +667,13 @@ router.post("/products", ...approvedStoreMiddleware, async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Please provide all required product information",
+      });
+    }
+
+    if (typeof isFeatured !== "boolean") {
+      return res.status(400).json({
+        success: false,
+        message: "Featured status must be true or false",
       });
     }
 
@@ -698,6 +757,7 @@ router.post("/products", ...approvedStoreMiddleware, async (req, res) => {
       imageUrl: imageUrl.trim(),
       image: imageUrl.trim(),
       images: [imageUrl.trim()],
+      isFeatured,
       status: numericStock > 0 ? "available" : "out_of_stock",
       storeId: req.store.id,
       storeName: req.store.name,
@@ -773,6 +833,7 @@ router.put("/products/:id", ...approvedStoreMiddleware, async (req, res) => {
       unit,
       stock,
       imageUrl,
+      isFeatured,
     } = req.body;
 
     if (
@@ -787,6 +848,16 @@ router.put("/products/:id", ...approvedStoreMiddleware, async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Please provide all required product information",
+      });
+    }
+
+    if (
+      isFeatured !== undefined &&
+      typeof isFeatured !== "boolean"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Featured status must be true or false",
       });
     }
 
@@ -885,6 +956,10 @@ router.put("/products/:id", ...approvedStoreMiddleware, async (req, res) => {
       imageUrl: imageUrl.trim(),
       image: imageUrl.trim(),
       images: [imageUrl.trim()],
+      isFeatured:
+        isFeatured === undefined
+          ? existingProduct.isFeatured === true
+          : isFeatured,
       status: numericStock > 0 ? "available" : "out_of_stock",
       updatedAt: new Date(),
     };

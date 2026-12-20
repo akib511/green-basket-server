@@ -1,4 +1,3 @@
-
 import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
@@ -6,8 +5,6 @@ import { requireAuth } from "../middleware/auth.js";
 import { createNotification } from "./notifications.js";
 
 const router = express.Router();
-
-router.use(requireAuth);
 
 const allowedRoles = ["customer", "manager"];
 
@@ -51,6 +48,97 @@ const getUserIdFilter = (userId) => {
 
   return { $in: values };
 };
+
+// PUBLIC GET: Latest customer reviews for Homepage
+// This route must stay before router.use(requireAuth).
+router.get("/home", async (req, res) => {
+  try {
+    const db = getDB();
+
+    const reviews = await db.collection("reviews")
+      .aggregate([
+        {
+          $match: {
+            rating: { $gte: 1, $lte: 5 },
+            comment: { $type: "string", $ne: "" },
+          },
+        },
+        {
+          $sort: {
+            createdAt: -1,
+          },
+        },
+        {
+          $limit: 6,
+        },
+        {
+          $lookup: {
+            from: "users",
+            let: {
+              reviewUserId: { $toString: "$userId" },
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $eq: [
+                      { $toString: "$_id" },
+                      "$$reviewUserId",
+                    ],
+                  },
+                },
+              },
+              {
+                $project: {
+                  name: 1,
+                  photoURL: 1,
+                  role: 1,
+                },
+              },
+            ],
+            as: "customer",
+          },
+        },
+        {
+          $unwind: {
+            path: "$customer",
+            preserveNullAndEmptyArrays: false,
+          },
+        },
+        {
+          $match: {
+            "customer.role": "customer",
+          },
+        },
+        {
+          $project: {
+            _id: 1,
+            rating: 1,
+            comment: 1,
+            createdAt: 1,
+            customerName: "$customer.name",
+            customerPhoto: "$customer.photoURL",
+          },
+        },
+      ])
+      .toArray();
+
+    return res.status(200).json({
+      success: true,
+      data: reviews,
+    });
+  } catch (error) {
+    console.error("Homepage Reviews Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch customer reviews.",
+    });
+  }
+});
+
+// All routes below this point require authentication.
+router.use(requireAuth);
 
 // GET: Products eligible for review
 router.get("/eligible-products", async (req, res) => {
