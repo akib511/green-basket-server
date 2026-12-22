@@ -140,7 +140,12 @@ router.post("/", requireAuth, async (req, res) => {
   const createdOrderIds = [];
 
   try {
-    if (!checkRole(req, res)) return;
+    if (req.user.role !== "customer") {
+  return res.status(403).json({
+    success: false,
+    message: "Only customers can place orders.",
+  });
+}
 
     const { deliveryInfo } = req.body;
 
@@ -673,7 +678,12 @@ router.get("/:id", requireAuth, async (req, res) => {
 // Customer cancels pending order
 router.patch("/:id/cancel", requireAuth, async (req, res) => {
   try {
-    if (!checkRole(req, res)) return;
+    if (req.user.role !== "customer") {
+  return res.status(403).json({
+    success: false,
+    message: "Only customers can cancel orders.",
+  });
+}
 
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(400).json({
