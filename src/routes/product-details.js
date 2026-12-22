@@ -1,11 +1,12 @@
 import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
+import { requireAuth } from "../middleware/auth.js";
 
 const router = express.Router();
 
 // GET /api/product-details/:id
-router.get("/:id", async (req, res) => {
+router.get("/:id", requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -97,7 +98,7 @@ router.get("/:id", async (req, res) => {
         category,
         reviews,
         reviewStats: {
-          averageRating: Number(stats.averageRating.toFixed(1)),
+          averageRating: Number((stats.averageRating || 0).toFixed(1)),
           totalReviews: stats.totalReviews,
         },
       },
