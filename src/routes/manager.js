@@ -1,5 +1,4 @@
-﻿
-import express from "express";
+﻿import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import {
@@ -62,6 +61,18 @@ router.get("/profile", ...managerMiddleware, async (req, res) => {
   try {
     const db = getDB();
 
+    // Get the latest manager information directly from MongoDB
+    const managerUser = await db.collection("users").findOne({
+      email: req.user.email,
+    });
+
+    if (!managerUser) {
+      return res.status(404).json({
+        success: false,
+        message: "Manager account not found in database",
+      });
+    }
+
     const store = await db.collection("stores").findOne({
       managerId: req.user.id,
     });
@@ -71,16 +82,16 @@ router.get("/profile", ...managerMiddleware, async (req, res) => {
       message: "Manager profile retrieved successfully",
       data: {
         manager: {
-          id: req.manager.id,
-          name: req.manager.name,
-          email: req.manager.email,
-          phoneNumber: req.user.phoneNumber || "",
-          photoURL: req.manager.photoURL,
-          role: req.manager.role,
+          id: String(managerUser.id || managerUser._id || req.user.id),
+          name: managerUser.name || "",
+          email: managerUser.email || req.user.email,
+          phoneNumber: managerUser.phoneNumber || "",
+          photoURL: managerUser.photoURL || "",
+          role: managerUser.role || req.user.role,
         },
         store: store
           ? {
-              id: store._id,
+              id: String(store._id),
               name: store.name || "",
               status: store.status || "pending",
             }
@@ -110,8 +121,10 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
     }
 
     const cleanName = name.trim();
+
     const cleanPhoneNumber =
       typeof phoneNumber === "string" ? phoneNumber.trim() : "";
+
     const cleanPhotoURL =
       typeof photoURL === "string" ? photoURL.trim() : "";
 
@@ -150,7 +163,10 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
     const db = getDB();
 
     const updateResult = await db.collection("users").updateOne(
-      { email: req.user.email },
+      {
+        email: req.user.email,
+        role: "manager",
+      },
       {
         $set: {
           name: cleanName,
@@ -168,20 +184,31 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
       });
     }
 
-    const updatedManager = {
-      id: req.user.id,
-      name: cleanName,
+    // Read the updated manager information from MongoDB
+    const managerUser = await db.collection("users").findOne({
       email: req.user.email,
-      phoneNumber: cleanPhoneNumber,
-      photoURL: cleanPhotoURL,
-      role: req.user.role,
-    };
+      role: "manager",
+    });
 
-    req.manager = updatedManager;
+    if (!managerUser) {
+      return res.status(404).json({
+        success: false,
+        message: "Updated manager account could not be retrieved",
+      });
+    }
 
     const store = await db.collection("stores").findOne({
       managerId: req.user.id,
     });
+
+    const updatedManager = {
+      id: String(managerUser.id || managerUser._id || req.user.id),
+      name: managerUser.name || "",
+      email: managerUser.email || req.user.email,
+      phoneNumber: managerUser.phoneNumber || "",
+      photoURL: managerUser.photoURL || "",
+      role: managerUser.role || req.user.role,
+    };
 
     res.status(200).json({
       success: true,
@@ -190,9 +217,9 @@ router.put("/profile", ...managerMiddleware, async (req, res) => {
         manager: updatedManager,
         store: store
           ? {
-              id: store._id,
-              name: store.name,
-              status: store.status,
+              id: String(store._id),
+              name: store.name || "",
+              status: store.status || "pending",
             }
           : null,
       },
@@ -500,6 +527,7 @@ router.put("/store", ...managerMiddleware, async (req, res) => {
 
     const db = getDB();
     const storesCollection = db.collection("stores");
+
     const existingStore = await storesCollection.findOne({
       managerId: req.user.id,
     });
