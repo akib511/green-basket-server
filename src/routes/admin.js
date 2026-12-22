@@ -2908,6 +2908,8 @@ router.get(
   }
 );
 
+
+
 // ============================================
 // PUT /api/admin/settings
 // Update Admin Settings
@@ -3076,13 +3078,19 @@ router.put(
 
       const now = new Date();
 
+      // Update only provided settings without removing existing values
+      const valuesUpdate = Object.fromEntries(
+        Object.entries(settings).map(([key, value]) => [
+          `values.${key}`,
+          value,
+        ])
+      );
+
       await db.collection("settings").updateOne(
         { type: "general" },
         {
           $set: {
-            values: {
-              ...settings,
-            },
+            ...valuesUpdate,
             updatedAt: now,
           },
           $setOnInsert: {

@@ -37,10 +37,13 @@ export async function createNotification(db, {
   if (dedupeKey) {
     doc.dedupeKey = dedupeKey;
     const result = await db.collection("notifications").updateOne(
-      { dedupeKey },
-      { $setOnInsert: doc },
-      { upsert: true }
-    );
+  {
+    dedupeKey,
+    userId: String(userId),
+  },
+  { $setOnInsert: doc },
+  { upsert: true }
+);
     return result.upsertedId || null;
   }
 
@@ -80,13 +83,20 @@ export async function notifyAdmins(db, payload) {
 }
 
 function ensureRole(req, res) {
-  if (!allowedRoles.has(req.user?.role)) {
+  const roleFromPath = req.baseUrl.split("/")[2];
+
+  if (
+    !allowedRoles.has(req.user?.role) ||
+    req.user.role !== roleFromPath
+  ) {
     res.status(403).json({
       success: false,
-      message: "Notifications are not available for this account.",
+      message: "You are not authorized to access these notifications.",
     });
+
     return false;
   }
+
   return true;
 }
 
