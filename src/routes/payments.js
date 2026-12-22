@@ -1,10 +1,13 @@
-﻿
-import express from "express";
+﻿import express from "express";
 import Stripe from "stripe";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/database.js";
 import { requireAuth } from "../middleware/auth.js";
-import { createNotification, getNotificationSettings, notifyAdmins } from "./notifications.js";
+import {
+  createNotification,
+  getNotificationSettings,
+  notifyAdmins,
+} from "./notifications.js";
 
 const router = express.Router();
 
@@ -98,15 +101,20 @@ const createPaymentNotification = async ({
 
 const notifyPaymentIssue = async ({ db, order, status, reference }) => {
   if (!order || (status !== "failed" && status !== "expired")) return;
+
   const settings = await getNotificationSettings(db);
+
   if (settings.orderNotifications === false) return;
 
   const label = status === "failed" ? "Failed" : "Expired";
+
   if (order.managerId) {
     await createNotification(db, {
       userId: order.managerId,
       title: `Payment ${label}`,
-      message: `Payment for order #${order.orderNumber} ${status === "failed" ? "failed" : "expired"}.`,
+      message: `Payment for order #${order.orderNumber} ${
+        status === "failed" ? "failed" : "expired"
+      }.`,
       type: "payment",
       category: `manager_payment_${status}`,
       relatedId: order._id,
@@ -114,9 +122,12 @@ const notifyPaymentIssue = async ({ db, order, status, reference }) => {
       dedupeKey: `manager_payment_${status}:${String(order._id)}:${reference}`,
     });
   }
+
   await notifyAdmins(db, {
     title: `Transaction ${label}`,
-    message: `Payment for order #${order.orderNumber} ${status === "failed" ? "failed" : "expired"}.`,
+    message: `Payment for order #${order.orderNumber} ${
+      status === "failed" ? "failed" : "expired"
+    }.`,
     type: "payment",
     category: `admin_payment_${status}`,
     relatedId: order._id,
@@ -177,9 +188,8 @@ const markOrdersPaidAndClearCart = async ({
     })
     .toArray();
 
-  // Notify customer, manager, and admins about successful payment.
-  // The same Stripe session will not create duplicate notifications.
   const settings = await getNotificationSettings(db);
+
   for (const order of paidOrders) {
     await createPaymentNotification({
       db,
@@ -206,7 +216,9 @@ const markOrdersPaidAndClearCart = async ({
     if (settings.orderNotifications !== false) {
       await notifyAdmins(db, {
         title: "Successful Transaction",
-        message: `Payment received for order #${order.orderNumber} (${Number(order.totalAmount || 0).toLocaleString("en-BD")} BDT).`,
+        message: `Payment received for order #${order.orderNumber} (${Number(
+          order.totalAmount || 0
+        ).toLocaleString("en-BD")} BDT).`,
         type: "payment",
         category: "admin_payment_success",
         relatedId: order._id,
@@ -254,6 +266,9 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
   const reservedProducts = [];
   const createdOrderIds = [];
 
+  let stripeSessionId = null;
+  let stripeSession = null;
+
   try {
     if (req.user?.role !== "customer") {
       return res.status(403).json({
@@ -267,9 +282,17 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     if (
       !deliveryInfo ||
       typeof deliveryInfo !== "object" ||
-      !deliveryInfo.name?.trim() ||
-      !deliveryInfo.phone?.trim() ||
-      !deliveryInfo.address?.trim()
+      Array.isArray(deliveryInfo) ||
+      typeof deliveryInfo.name !== "string" ||
+      !deliveryInfo.name.trim() ||
+      typeof deliveryInfo.phone !== "string" ||
+      !deliveryInfo.phone.trim() ||
+      typeof deliveryInfo.address !== "string" ||
+      !deliveryInfo.address.trim() ||
+      (deliveryInfo.city != null && typeof deliveryInfo.city !== "string") ||
+      (deliveryInfo.area != null && typeof deliveryInfo.area !== "string") ||
+      (deliveryInfo.instructions != null &&
+        typeof deliveryInfo.instructions !== "string")
     ) {
       return res.status(400).json({
         success: false,
@@ -315,6 +338,9 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
       });
     }
 
+    // Validate and combine duplicate products
+    const combinedItems = new Map();
+
     for (const item of checkoutItems) {
       if (!ObjectId.isValid(item.productId)) {
         return res.status(400).json({
@@ -323,13 +349,32 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
         });
       }
 
-      if (!Number.isInteger(item.quantity) || item.quantity < 1) {
+      if (!Number.isSafeInteger(item.quantity) || item.quantity < 1) {
         return res.status(400).json({
           success: false,
           message: "Quantity must be a positive integer",
         });
       }
+
+      const existing = combinedItems.get(item.productId);
+
+      const totalQuantity = (existing?.quantity || 0) + item.quantity;
+
+      if (!Number.isSafeInteger(totalQuantity)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid total product quantity",
+        });
+      }
+
+      combinedItems.set(item.productId, {
+        productId: item.productId,
+        quantity: totalQuantity,
+        productName: item.productName || existing?.productName,
+      });
     }
+
+    checkoutItems = Array.from(combinedItems.values());
 
     const productIds = checkoutItems.map(
       (item) => new ObjectId(item.productId)
@@ -342,10 +387,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
       .toArray();
 
     const productMap = new Map(
-      products.map((product) => [
-        product._id.toString(),
-        product,
-      ])
+      products.map((product) => [product._id.toString(), product])
     );
 
     const groupedOrders = new Map();
@@ -369,20 +411,14 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
         req.user.role === "manager" &&
         String(product.managerId) === req.user.id
       ) {
-        throw new Error(
-          "You cannot purchase products from your own store"
-        );
+        throw new Error("You cannot purchase products from your own store");
       }
 
       if (product.stock < cartItem.quantity) {
-        throw new Error(
-          `Insufficient stock for ${product.name}`
-        );
+        throw new Error(`Insufficient stock for ${product.name}`);
       }
 
-      const price = Number(
-        product.discountPrice ?? product.price
-      );
+      const price = Number(product.discountPrice ?? product.price);
 
       if (!Number.isFinite(price) || price <= 0) {
         throw new Error(`Invalid price for ${product.name}`);
@@ -418,9 +454,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
 
       lineItems.push({
         price_data: {
-          currency: (
-            process.env.PAYMENT_CURRENCY || "bdt"
-          ).toLowerCase(),
+          currency: (process.env.PAYMENT_CURRENCY || "bdt").toLowerCase(),
           product_data: {
             name: product.name,
             description: `${product.unit || "Unit"} | ${
@@ -513,14 +547,11 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
       createdOrderIds.push(result.insertedId);
     }
 
-    const orderIds = createdOrderIds.map((id) =>
-      id.toString()
-    );
+    const orderIds = createdOrderIds.map((id) => id.toString());
 
     const stripe = getStripe();
 
-    const clientUrl =
-      process.env.CLIENT_URL || "http://localhost:3000";
+    const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
 
     const singleItem =
       Array.isArray(requestedItems) && requestedItems.length === 1
@@ -538,9 +569,7 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
 
     const session = await stripe.checkout.sessions.create({
       mode: "payment",
-
-      allowed_payment_method_types: ["card"],
-
+      payment_method_types: ["card"],
       line_items: lineItems,
 
       customer_email: req.user.email || undefined,
@@ -558,12 +587,13 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
         },
       },
 
-      success_url:
-        `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      success_url: `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
 
-      cancel_url:
-        `${clientUrl}/checkout?${cancelParams.toString()}`,
+      cancel_url: `${clientUrl}/checkout?${cancelParams.toString()}`,
     });
+
+    stripeSessionId = session.id;
+    stripeSession = session;
 
     await orderCollection.updateMany(
       {
@@ -589,33 +619,56 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
   } catch (error) {
     console.error("Stripe Checkout Error:", error);
 
-    const db = getDB();
-
-    if (reservedProducts.length > 0) {
-      await Promise.all(
-        reservedProducts.map(({ productId, quantity }) =>
-          db.collection("products").updateOne(
-            { _id: productId },
-            {
-              $inc: {
-                stock: quantity,
-              },
-            }
-          )
-        )
+    // Recovery: Stripe session already exists.
+    // Return checkout URL instead of losing the customer's payment session.
+    if (stripeSession?.url) {
+      console.error(
+        "Checkout session created, but a later operation failed:",
+        error.message
       );
+
+      return res.status(201).json({
+        success: true,
+        message: "Checkout session created successfully",
+        data: {
+          checkoutUrl: stripeSession.url,
+          sessionId: stripeSession.id,
+        },
+      });
     }
 
-    if (createdOrderIds.length > 0) {
-      await db.collection("orders").deleteMany({
-        _id: { $in: createdOrderIds },
-      });
+    // Rollback only if Stripe Checkout Session was not created.
+    if (!stripeSessionId) {
+      const db = getDB();
+
+      if (reservedProducts.length > 0) {
+        await Promise.all(
+          reservedProducts.map(({ productId, quantity }) =>
+            db.collection("products").updateOne(
+              { _id: productId },
+              {
+                $inc: {
+                  stock: quantity,
+                },
+                $set: {
+                  updatedAt: new Date(),
+                },
+              }
+            )
+          )
+        );
+      }
+
+      if (createdOrderIds.length > 0) {
+        await db.collection("orders").deleteMany({
+          _id: { $in: createdOrderIds },
+        });
+      }
     }
 
     return res.status(400).json({
       success: false,
-      message:
-        error.message || "Unable to create payment session",
+      message: error.message || "Unable to create payment session",
     });
   }
 });
@@ -672,17 +725,14 @@ router.post("/confirm", requireAuth, async (req, res) => {
 
     const db = getDB();
 
-    const {
-      updated,
-      cartUpdated,
-      paidOrders,
-    } = await markOrdersPaidAndClearCart({
-      db,
-      userId: req.user.id,
-      orderIds,
-      session,
-      clearCart: session.metadata?.checkoutType !== "single",
-    });
+    const { updated, cartUpdated, paidOrders } =
+      await markOrdersPaidAndClearCart({
+        db,
+        userId: req.user.id,
+        orderIds,
+        session,
+        clearCart: session.metadata?.checkoutType !== "single",
+      });
 
     return res.status(200).json({
       success: true,
@@ -757,14 +807,13 @@ export const handleStripeWebhook = async (req, res) => {
         });
       }
 
-      const { updated, cartUpdated } =
-        await markOrdersPaidAndClearCart({
-          db,
-          userId,
-          orderIds,
-          session,
-          clearCart: session.metadata?.checkoutType !== "single",
-        });
+      const { updated, cartUpdated } = await markOrdersPaidAndClearCart({
+        db,
+        userId,
+        orderIds,
+        session,
+        clearCart: session.metadata?.checkoutType !== "single",
+      });
 
       console.log("Orders marked as paid:", updated);
       console.log("Purchased cart items removed:", cartUpdated);
@@ -776,9 +825,7 @@ export const handleStripeWebhook = async (req, res) => {
       const paymentIntent = event.data.object;
 
       const userId = paymentIntent.metadata?.userId;
-      const orderIds = parseOrderIds(
-        paymentIntent.metadata?.orderIds
-      );
+      const orderIds = parseOrderIds(paymentIntent.metadata?.orderIds);
 
       if (userId && orderIds.length > 0) {
         const failedOrders = await orderCollection
@@ -798,6 +845,7 @@ export const handleStripeWebhook = async (req, res) => {
             status: "failed",
             paymentReference: paymentIntent.id,
           });
+
           await notifyPaymentIssue({
             db,
             order,
@@ -835,6 +883,7 @@ export const handleStripeWebhook = async (req, res) => {
             status: "failed",
             paymentReference: session.id,
           });
+
           await notifyPaymentIssue({
             db,
             order,
@@ -901,6 +950,7 @@ export const handleStripeWebhook = async (req, res) => {
             status: "expired",
             paymentReference: session.id,
           });
+
           await notifyPaymentIssue({
             db,
             order,
