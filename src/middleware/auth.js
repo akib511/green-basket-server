@@ -1,11 +1,12 @@
 ﻿import "dotenv/config";
-import { betterAuth } from "better-auth";
-import { mongodbAdapter } from "@better-auth/mongo-adapter";
-import { MongoClient } from "mongodb";
 import { getDB } from "../config/database.js";
+import { requireJWT } from "./jwt-auth.js";
 
+// Allowed application roles
+const ALLOWED_ROLES = ["customer", "manager", "admin"];
+
+// Initialize Better Auth (kept for existing auth configuration)
 let authInstance;
-let mongoClient;
 
 // Create Admin Notifications after new customer registration
 async function notifyAdminsAboutNewCustomer(user) {
@@ -13,28 +14,34 @@ async function notifyAdminsAboutNewCustomer(user) {
     if (user.role !== "customer") return;
 
     const db = getDB();
+
     const settingsDoc = await db
       .collection("settings")
       .findOne({ type: "general" });
 
     if (settingsDoc?.values?.newCustomerRegistration === false) return;
 
-    const customerId = String(
-      user.id || user._id?.toString() || ""
-    );
+    const customerId = String(user.id || user._id?.toString() || "");
+
     if (!customerId) return;
 
     const admins = await db
       .collection("users")
-      .find({ role: "admin" }, { projection: { _id: 1, id: 1 } })
+      .find(
+        { role: "admin" },
+        { projection: { _id: 1, id: 1 } }
+      )
       .toArray();
 
     const now = new Date();
+
     for (const admin of admins) {
       const adminId = String(admin.id || admin._id?.toString() || "");
+
       if (!adminId) continue;
 
       const dedupeKey = `new_customer_registration:${customerId}:admin:${adminId}`;
+
       await db.collection("notifications").updateOne(
         { dedupeKey },
         {
@@ -55,111 +62,28 @@ async function notifyAdminsAboutNewCustomer(user) {
       );
     }
   } catch (error) {
-    // Notification failure must not break customer registration
-    console.error("Admin customer registration notification error:", error);
+    console.error(
+      "Admin customer registration notification error:",
+      error
+    );
   }
 }
 
-async function getAuth() {
-  if (!authInstance) {
-    const db = getDB();
-
-    if (!mongoClient) {
-      const uri = process.env.MONGODB_URI;
-
-      if (!uri) {
-        throw new Error("MONGODB_URI is not set");
-      }
-
-      mongoClient = new MongoClient(uri);
-      await mongoClient.connect();
-    }
-
-    authInstance = betterAuth({
-      baseURL:
-        process.env.BETTER_AUTH_URL ||
-        process.env.NEXT_PUBLIC_APP_URL ||
-        "http://localhost:3000",
-
-      secret: process.env.BETTER_AUTH_SECRET,
-
-      database: mongodbAdapter(db, {
-        client: mongoClient,
-        usePlural: true,
-      }),
-
-      databaseHooks: {
-        user: {
-          create: {
-            after: async (user) => {
-              await notifyAdminsAboutNewCustomer(user);
-            },
-          },
-        },
-      },
-
-      emailAndPassword: {
-        enabled: true,
-      },
-
-      user: {
-        additionalFields: {
-          role: {
-            type: "string",
-            required: true,
-            defaultValue: "customer",
-            input: false,
-          },
-          photoURL: {
-            type: "string",
-            required: false,
-            input: false,
-          },
-        },
-      },
-
-      trustedOrigins: [
-        process.env.BETTER_AUTH_URL,
-        process.env.NEXT_PUBLIC_APP_URL,
-        process.env.CLIENT_URL,
-        "http://localhost:3000",
-      ].filter(Boolean),
-    });
-  }
-
-  return authInstance;
-}
-
-// Verify authenticated user
+// JWT-based authentication middleware
 export async function requireAuth(req, res, next) {
-  try {
-    const auth = await getAuth();
+  return requireJWT(req, res, next);
+}
 
-    const session = await auth.api.getSession({
-      headers: {
-        cookie: req.headers.cookie || "",
-      },
-    });
-
-    if (!session?.user) {
-      return res.status(401).json({
-        success: false,
-        message: "Unauthenticated - no valid session",
-      });
-    }
-
-    req.user = session.user;
-    req.session = session;
-
-    next();
-  } catch (error) {
-    console.error("Auth middleware error:", error);
-
-    return res.status(401).json({
+// Verify customer role
+export function requireCustomer(req, res, next) {
+  if (!req.user || req.user.role !== "customer") {
+    return res.status(403).json({
       success: false,
-      message: "Unauthenticated - session verification failed",
+      message: "Forbidden - customer role required.",
     });
   }
+
+  return next();
 }
 
 // Verify manager role
@@ -167,7 +91,7 @@ export function requireManager(req, res, next) {
   if (!req.user || req.user.role !== "manager") {
     return res.status(403).json({
       success: false,
-      message: "Forbidden - manager role required",
+      message: "Forbidden - manager role required.",
     });
   }
 
@@ -179,17 +103,16 @@ export function requireManager(req, res, next) {
     photoURL: req.user.photoURL || "",
   };
 
-  next();
+  return next();
 }
 
 // Verify store ownership
-// This middleware never creates a store.
 export async function requireStoreOwnership(req, res, next) {
   try {
     if (!req.user || req.user.role !== "manager") {
       return res.status(403).json({
         success: false,
-        message: "Forbidden - manager role required",
+        message: "Forbidden - manager role required.",
       });
     }
 
@@ -215,23 +138,23 @@ export async function requireStoreOwnership(req, res, next) {
       managerId: store.managerId,
     };
 
-    next();
+    return next();
   } catch (error) {
-    console.error("Store ownership middleware error:", error);
+    console.error("Store ownership verification error:", error);
 
     return res.status(500).json({
       success: false,
-      message: "Internal server error while verifying store ownership",
+      message: "Unable to verify store ownership.",
     });
   }
 }
 
-// Allow product management only after admin approval.
+// Verify approved store
 export function requireApprovedStore(req, res, next) {
   if (!req.store) {
     return res.status(404).json({
       success: false,
-      message: "Store not found",
+      message: "Store not found.",
       code: "STORE_NOT_FOUND",
     });
   }
@@ -249,7 +172,7 @@ export function requireApprovedStore(req, res, next) {
     });
   }
 
-  next();
+  return next();
 }
 
 // Verify admin role
@@ -257,15 +180,16 @@ export function requireAdmin(req, res, next) {
   if (!req.user || req.user.role !== "admin") {
     return res.status(403).json({
       success: false,
-      message: "Forbidden - admin role required",
+      message: "Forbidden - admin role required.",
     });
   }
 
-  next();
+  return next();
 }
 
 export default {
   requireAuth,
+  requireCustomer,
   requireManager,
   requireStoreOwnership,
   requireApprovedStore,
