@@ -1072,4 +1072,4 @@ router.delete("/products/:id", ...approvedStoreMiddleware, async (req, res) => {
   }
 });
 
-export { router as managerRouter };
+export { router as managerRouter }
